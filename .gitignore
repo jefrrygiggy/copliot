@@ -1,0 +1,70 @@
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Node
+node_modules/
+
+# Compiled frontend dist (source of truth is in frontend/src)
+frontend/dist/
+.eggs/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Environment / secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# MyPy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+pip-log.txt
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Docker volumes / local data
+docker/volumes/
+data/
+
+# Alembic (keep structure, but ignore local dev dbs inside)
+# migrations/ is committed

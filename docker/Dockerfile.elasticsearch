@@ -1,0 +1,14 @@
+# Elasticsearch with IK Analyzer pre-installed
+# Build:  docker build -f docker/Dockerfile.elasticsearch -t copilot-elasticsearch:8.15.0-ik .
+# Use:    image: copilot-elasticsearch:8.15.0-ik  in docker-compose.middleware.yml
+
+FROM docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+
+# Install IK plugin (Chinese-friendly analyzer)
+# See https://github.com/medcl/elasticsearch-analysis-ik/releases
+ARG IK_VERSION=8.15.0
+RUN bin/elasticsearch-plugin install --batch \
+    https://github.com/medcl/elasticsearch-analysis-ik/releases/download/v${IK_VERSION}/elasticsearch-analysis-ik-${IK_VERSION}.zip
+
+# Run as the built-in `elasticsearch` user
+USER elasticsearch

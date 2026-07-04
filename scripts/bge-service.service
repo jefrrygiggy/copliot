@@ -1,0 +1,20 @@
+[Unit]
+Description=BGE Embedding + Reranker HTTP Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/bge-service
+Environment=EMBED_MODEL_DIR=/opt/bge-service/models_cache/BAAI/bge-large-zh-v1.5
+Environment=RERANK_MODEL_DIR=/opt/bge-service/models_cache/BAAI/bge-reranker-large
+Environment=BGE_DEVICE=cpu
+Environment=BGE_DTYPE=float16
+ExecStart=/opt/bge-service/venv/bin/uvicorn app:app --host 0.0.0.0 --port 9800 --workers 1
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/opt/bge-service/service.log
+StandardError=append:/opt/bge-service/service.log
+
+[Install]
+WantedBy=multi-user.target

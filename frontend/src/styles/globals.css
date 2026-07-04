@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-canvas text-ink font-sans antialiased;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv11", "ss01";
+  }
+
+  ::selection {
+    @apply bg-amber/30 text-ink-primary;
+  }
+
+  /* Scrollbar (subtle) */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(245, 242, 236, 0.08);
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(245, 242, 236, 0.16);
+  }
+
+  /* Inputs */
+  input,
+  textarea {
+    background: transparent;
+    outline: none;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: theme(colors.ink.tertiary);
+  }
+}
+
+@layer components {
+  /* Hairline border helper */
+  .hairline {
+    @apply border border-line-soft;
+  }
+  .hairline-b {
+    @apply border-b border-line-soft;
+  }
+  .hairline-t {
+    @apply border-t border-line-soft;
+  }
+  .hairline-r {
+    @apply border-r border-line-soft;
+  }
+  .hairline-l {
+    @apply border-l border-line-soft;
+  }
+
+  /* Eyebrow label */
+  .eyebrow {
+    @apply text-meta uppercase text-ink-tertiary font-medium tracking-wider;
+  }
+
+  /* Shimmer overlay for amber loading */
+  .shimmer-amber {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(245, 158, 11, 0.18) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    @apply animate-shimmer;
+  }
+}

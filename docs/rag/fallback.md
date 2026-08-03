@@ -15,8 +15,8 @@
 
 | 组件 | 故障场景 | 降级策略 | 用户可感知影响 |
 |------|----------|----------|----------------|
-| **Milvus** | 服务不可用 | 只用 ES 检索 | 可能漏掉语义相关结果 |
-| **Elasticsearch** | 服务不可用 | 只用 Milvus 检索 | 关键词匹配结果减少 |
+| **Milvus** | 服务不可用 | 只用 BM25 检索 | 可能漏掉语义相关结果 |
+| **BM25 (in-process)** | 服务不可用 | 只用 Milvus 检索 | 关键词匹配结果减少 |
 | **LLM API** | 超时/错误 | 返回 fallback 回答 | 回答可能较简短 |
 | **Redis** | 连接失败 | 禁用缓存，直接查库 | 响应延迟增加 |
 | **RabbitMQ** | 队列阻塞 | 切换为同步处理 | 文档上传变慢 |
@@ -34,12 +34,12 @@ async def retrieve_with_fallback(question, user_id):
     try:
         # 尝试混合检索
         vector_results = await milvus_client.search(...)
-        text_results = await es_client.search(...)
+        text_results = await bm25_aretrieve(...)
         return merge_and_rerank(vector_results, text_results)
     except MilvusException:
-        # 只用 Elasticsearch
-        logger.warning("Milvus unavailable, using ES only")
-        text_results = await es_client.search(...)
+        # 只用 BM25
+        logger.warning("Milvus unavailable, using BM25 only")
+        text_results = await bm25_aretrieve(...)
         return rerank_only(text_results)
     except Exception as e:
         # 最差情况：返回空结果，让 LLM 用知识回答
@@ -53,7 +53,7 @@ async def retrieve_with_fallback(question, user_id):
 
 ---
 
-### 2. Elasticsearch 故障降级
+### 2. BM25 故障降级
 
 ```python
 # 伪代码：ES 故障降级
@@ -61,11 +61,11 @@ async def retrieve_with_fallback(question, user_id):
     try:
         # 尝试混合检索
         vector_results = await milvus_client.search(...)
-        text_results = await es_client.search(...)
+        text_results = await bm25_aretrieve(...)
         return merge_and_rerank(vector_results, text_results)
-    except ElasticsearchException:
+    except Exception:
         # 只用 Milvus
-        logger.warning("ES unavailable, using Milvus only")
+        logger.warning("BM25 unavailable, using Milvus only")
         vector_results = await milvus_client.search(...)
         return vector_results
     except Exception as e:
@@ -170,7 +170,6 @@ async def health_check():
         "database": await check_db(),
         "redis": await check_redis(),
         "milvus": await check_milvus(),
-        "elasticsearch": await check_es(),
         "llm": await check_llm(),
     }
 

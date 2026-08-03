@@ -9,6 +9,13 @@ Provides four independent judges:
 Each judge returns a score in [0.0, 1.0] and a reasoning string.
 All judges are best-effort: if the LLM call or parsing fails, callers
 can fall back to deterministic metrics.
+
+**Provenance:** ``judge_metadata()`` exposes the judge model identity
+(provider / model / base_url_host / temperature / prompt_version) so eval
+runs can record *which* model judged the answers - a judge score is only
+meaningful if the judging model is known and reproducible. Bump
+``JUDGE_PROMPT_VERSION`` whenever a judge prompt template changes so old
+judged.json files remain interpretable.
 """
 
 from __future__ import annotations
@@ -16,8 +23,14 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# Bump when any judge prompt template (faithfulness / answer_relevancy /
+# completeness / context_precision) changes. Persisted into judged.json so
+# historical judge scores stay interpretable against the prompt that produced them.
+JUDGE_PROMPT_VERSION = "v1"
 
 
 @dataclass
@@ -26,6 +39,41 @@ class JudgeResult:
 
     score: float
     reasoning: str
+
+
+def judge_metadata(temperature: float = 0.0) -> dict[str, object]:
+    """Return the provenance of the judge model for the current configuration.
+
+    Reads ``settings`` + ``get_chat_llm`` (no LLM call) so an eval run can stamp
+    *which* model judged its answers into ``judged.json``. A judge score is only
+    reproducible if the judging model, provider, base URL and prompt version are
+    known - without this, two judged.json files cannot be compared even if their
+    numbers match, because they may have been produced by different models.
+
+    Keys:
+    - ``provider``     - "anthropic" / "openai" (``settings.LLM_PROVIDER``)
+    - ``model``        - the model id (``ANTHROPIC_MODEL`` / ``OPENAI_MODEL``)
+    - ``base_url_host``- netloc of the endpoint (host only, no path/key)
+    - ``temperature``  - the judge temperature (hardcoded 0.0 for determinism)
+    - ``prompt_version``- ``JUDGE_PROMPT_VERSION``
+    """
+    from copilot.config import settings
+
+    provider = (settings.LLM_PROVIDER or "anthropic").lower()
+    if provider == "anthropic":
+        model = settings.ANTHROPIC_MODEL
+        base_url = settings.ANTHROPIC_BASE_URL
+    else:
+        model = settings.OPENAI_MODEL
+        base_url = settings.OPENAI_BASE_URL
+    host = urlparse(base_url or "").netloc or None
+    return {
+        "provider": provider,
+        "model": model,
+        "base_url_host": host,
+        "temperature": temperature,
+        "prompt_version": JUDGE_PROMPT_VERSION,
+    }
 
 
 class LLMJudge:

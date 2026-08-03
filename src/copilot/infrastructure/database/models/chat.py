@@ -1,4 +1,6 @@
-from sqlalchemy import ForeignKey, Integer, String, Text
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from copilot.infrastructure.database.models.base import Base, TimestampMixin, UUIDMixin
@@ -10,6 +12,7 @@ class ChatSessionModel(Base, UUIDMixin, TimestampMixin):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"))
     title: Mapped[str] = mapped_column(String(255), default="")
     summary: Mapped[str] = mapped_column(Text, default="")
+    strategy: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     messages: Mapped[list["ChatMessageModel"]] = relationship(
         back_populates="session",
@@ -26,5 +29,11 @@ class ChatMessageModel(Base, UUIDMixin, TimestampMixin):
     role: Mapped[str] = mapped_column(String(20))  # user, assistant, system
     content: Mapped[str] = mapped_column(Text)
     token_count: Mapped[int] = mapped_column(Integer, default=0)
+    feedback: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    feedback_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    negative_gap_recorded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    feedback_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     session: Mapped["ChatSessionModel"] = relationship(back_populates="messages")

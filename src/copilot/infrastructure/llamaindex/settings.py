@@ -79,12 +79,12 @@ def configure_llamaindex() -> None:
     _patch_langchain_community_imports()
     _patch_llamaindex_openai_utils()
 
+    from langchain_core.messages import AIMessage
     from llama_index.core import Settings
+    from llama_index.core.base.llms.types import CompletionResponse
 
     # LLM — reuse the project's ChatAnthropic / ChatOpenAI via LangChain adapter
     from llama_index.llms.langchain import LangChainLLM
-    from llama_index.core.base.llms.types import CompletionResponse, ChatResponse
-    from langchain_core.messages import AIMessage
 
     from copilot.infrastructure.langchain.llm import get_chat_llm
 

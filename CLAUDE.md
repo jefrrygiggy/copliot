@@ -6,10 +6,9 @@ Build an enterprise-grade knowledge governance platform based on:
 
 * FastAPI
 * LangChain + LangGraph
-* PostgreSQL
+* MySQL
 * Redis
 * RabbitMQ (replacing Kafka)
-* Elasticsearch
 * Milvus
 * MinIO
 
@@ -26,7 +25,7 @@ Build an enterprise-grade knowledge governance platform based on:
 * **Cache**: Redis (session, RAG, embedding cache)
 * **Message Queue**: RabbitMQ (aio-pika)
 * **Object Storage**: MinIO
-* **Full-text Search**: Elasticsearch 8.x (ik_max_word analyzer)
+* **Lexical Retrieval (BM25)**: in-process `rank_bm25` + `jieba` (replaces Elasticsearch; corpus sourced from MySQL `document_chunks`)
 * **Vector Search**: Milvus 2.4+
 * **LLM**: OpenAI GPT-4o
 * **Embedding**: BAAI/bge-large-zh-v1.5 (local)
@@ -61,8 +60,8 @@ src/copilot/
 │   ├── redis/                 # Redis cache client
 │   ├── rabbitmq/              # RabbitMQ publisher + consumers
 │   ├── minio/                 # MinIO storage client
-│   ├── elasticsearch/         # ES search client
 │   ├── milvus/                # Milvus vector client
+│   ├── llamaindex/            # LlamaIndex stores (Milvus dense + in-process BM25)
 │   └── langchain/             # LLM, Embedding, Reranker factories
 ├── interfaces/                # Interface Layer (API routers)
 │   ├── auth/router.py
@@ -160,7 +159,7 @@ Use RabbitMQ for:
 
 All long-running jobs must be asynchronous.
 
-Consumer chain: parse → embed (BGE) → index (Milvus + ES)
+Consumer chain: parse → embed (BGE) → index (Milvus; BM25 reads the DB corpus directly, no separate index)
 
 ---
 
@@ -169,7 +168,7 @@ Consumer chain: parse → embed (BGE) → index (Milvus + ES)
 Always use Hybrid Search:
 
 ```
-Milvus (vector) + Elasticsearch (full-text)
+Milvus (vector) + in-process BM25 (rank_bm25 + jieba)
 ↓
 Merge & Deduplicate
 ↓
@@ -254,8 +253,22 @@ This project uses Claude Code workflows for phased development:
 | `rag` | Phase 4 | LangGraph RAG engine, hybrid search, knowledge gap |
 | `evaluation` | Phase 5 | RAG quality evaluation, metrics dashboard |
 | `infra` | Phase 6 | MCP, Prometheus, Dockerfile, middleware, docs |
+| `enterprise-hardening` | Maintenance | Security, consistency, RAG runtime, architecture, CI, and release verification |
 
 To start development, run Phase 0 first:
 ```
 # Tell Claude: "Execute the scaffold workflow"
 ```
+
+For the enterprise hardening workflow, run one phase at a time and review the
+diff before continuing:
+
+```text
+# Tell Claude: "Execute the enterprise-hardening workflow with
+# args = { from_phase: 1, to_phase: 1 }"
+```
+
+The workflow has eight resumable phases. Set `finish_multi_agent: true` only
+when the current change set should include the full persistent HITL approval
+flow. Set `run_eval: true` only when the evaluation infrastructure and paid LLM
+calls are available.

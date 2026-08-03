@@ -217,20 +217,6 @@
     description: "向量数据库服务停止响应"
 ```
 
-### Elasticsearch 服务不可用
-
-```yaml
-- alert: ElasticsearchServiceDown
-  expr: |
-    up{job="elasticsearch"} == 0
-  for: 1m
-  labels:
-    severity: critical
-    team: rag
-  annotations:
-    summary: "Elasticsearch 服务不可用"
-    description: "全文搜索引擎服务停止响应"
-```
 
 ---
 

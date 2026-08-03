@@ -1,79 +1,294 @@
-"""Document parse consumer — receives parse messages, extracts text, chunks it."""
+"""Document parse consumer - idempotent, version-guarded, transactional.
+
+Phase-3 hardening makes the parse handler at-least-once + idempotent:
+
+* **Versioned envelope**: reads the canonical event envelope
+  (:class:`copilot.infrastructure.messaging.events.DocumentEvent`) off the
+  message, NOT a bare ``document_id``. The envelope carries ``event_id`` (dedup
+  key), ``document_version`` (monotonic, source of stale-event detection),
+  ``occurred_at``, ``correlation_id`` (threaded end-to-end), and a typed
+  ``payload``.
+* **Dedup**: calls ``OutboxRepository.record_processed_event`` inside the SAME
+  DB transaction that writes chunks + the status transition. A duplicate
+  redelivery of the same ``event_id`` is a no-op (returns ``False``) and the
+  consumer acks without re-doing work.
+* **Stale-version guard**: if ``event.document_version`` < the current
+  ``DocumentModel.version`` at handle time, the event is stale - ack + log a
+  warning without mutating state (no out-of-order overwrite).
+* **Idempotent work**: ``delete_chunks`` + re-insert over the same
+  ``document_id``; the UNIQUE(document_id, chunk_index) constraint (from t3)
+  means a re-delivery after a crash point converges on the same chunk rows.
+* **Transactional next stage**: appends a NEW outbox event for
+  ``document.embed`` inside the same transaction - NEVER publishes directly to
+  the broker (closes the dual-write gap).
+* **Normalized status**: uses the existing ``DocumentStatus`` enum
+  (PROCESSING/INDEXING/INDEXED/READY/FAILED), NOT the legacy
+  PARSING/PARSED/EMBEDDING/EMBEDDED literals, so the CHECK constraint (t3)
+  does not need widening. The upload service already transitioned
+  UPLOADING -> PROCESSING before publishing the parse event, so parse work
+  happens while the document is PROCESSING and leaves it PROCESSING.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import aio_pika
-
-from copilot.application.document.chunker import split_text
-from copilot.application.document.parsers import extract_text
 from copilot.config import settings
+from copilot.domain.document.entities import DocumentStatus
 from copilot.infrastructure.database.connection import async_session_factory
 from copilot.infrastructure.database.models.document import DocumentChunkModel
-from copilot.infrastructure.repositories.document import DocumentRepository
+from copilot.infrastructure.rabbitmq.worker_runtime import (
+    ConsumerRunner,
+    OutboxRepositoryPort,
+    build_next_event,
+    build_outbox_repo,
+    parse_envelope,
+)
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
 
 logger = logging.getLogger(__name__)
 
 
 class DocumentParseConsumer:
+    """Idempotent parse consumer.
+
+    The handler method :meth:`_parse_document` is a plain async function
+    taking the decoded envelope dict, so ``t6`` can drive it directly with a
+    fake session factory + fake outbox repo + fake storage and assert
+    idempotency / stale-version rejection / dedup without a live broker.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[Any] | None = None,
+        outbox_repo_factory: Any = None,
+        document_repo_factory: Any = None,
+        storage: Any = None,
+        connection_factory: Any = None,
+        runner: ConsumerRunner | None = None,
+        failure_marker: Any = None,
+    ) -> None:
+        self._session_factory = session_factory or async_session_factory
+        # outbox_repo_factory(session) -> OutboxRepositoryPort; defaults to the
+        # concrete adapter bound to the SAME session as the chunk writes.
+        self._outbox_repo_factory = outbox_repo_factory or build_outbox_repo
+        # document_repo_factory(session) -> DocumentRepository; defaults to the
+        # concrete adapter bound to the SAME session. Injectable so tests pass
+        # an in-memory fake repo.
+        self._document_repo_factory = document_repo_factory or _document_repo
+        # Injectable storage so tests pass a FakeStorage instead of minio_client.
+        self._storage = storage
+        self._connection_factory = connection_factory
+        self._runner = runner
+        # failure_marker(document_id) -> Awaitable; defaults to the real
+        # fresh-session FAILED transition. Injectable so tests do not need a
+        # real DocumentRepository bound to the fake session.
+        self._failure_marker = failure_marker or (
+            lambda document_id: _mark_failed(self._session_factory, document_id)
+        )
+
+    # ------------------------------------------------------------------
+    # Storage indirection (so tests inject a fake)
+    # ------------------------------------------------------------------
+    def _get_storage(self) -> Any:
+        if self._storage is not None:
+            return self._storage
+        from copilot.infrastructure.minio.client import minio_client
+
+        return minio_client
+
+    # ------------------------------------------------------------------
+    # Broker lifecycle (delegates to ConsumerRunner)
+    # ------------------------------------------------------------------
     async def start(self) -> None:
-        connection = await aio_pika.connect_robust(settings.RABBITMQ_URL)
-        channel = await connection.channel()
-        queue = await channel.declare_queue("document.parse", durable=True)
+        runner = self._runner or ConsumerRunner(
+            queue_name="document.parse",
+            handler=self._on_message,
+            connection_factory=self._connection_factory,
+            prefetch_count=int(getattr(settings, "RABBITMQ_PREFETCH_COUNT", 1)),
+        )
+        self._runner = runner
+        await runner.run()
 
-        async with queue.iterator() as queue_iter:
-            async for message in queue_iter:
-                async with message.process():
-                    data = json.loads(message.body)
-                    await self._parse_document(data)
+    def request_stop(self) -> None:
+        if self._runner is not None:
+            self._runner.request_stop()
 
-    async def _parse_document(self, data: dict) -> None:
-        document_id = data["document_id"]
-        object_key = data["object_key"]
-        file_type = data["file_type"]
-        logger.info("Parsing document %s (type=%s)", document_id, file_type)
+    async def _on_message(self, envelope: dict[str, Any]) -> None:
+        """Runner entry point: the runner already decoded the body to a dict."""
+        await self._parse_document(envelope)
 
-        async with async_session_factory() as session:
-            repo = DocumentRepository(session)
+    # ------------------------------------------------------------------
+    # Handler (testable directly)
+    # ------------------------------------------------------------------
+    async def _parse_document(self, envelope: dict[str, Any]) -> None:
+        event = parse_envelope(envelope)
+        document_id = event["document_id"]
+        event_id = event["event_id"]
+        event_version = event["document_version"]
+        correlation_id = event.get("correlation_id")
+        payload = event.get("payload") or {}
+        object_key = str(payload.get("object_key") or "")
+        file_type = str(payload.get("file_type") or "")
+        logger.info(
+            "parse event_id=%s document_id=%s version=%s corr=%s",
+            event_id,
+            document_id,
+            event_version,
+            correlation_id,
+        )
+
+        async with self._session_factory() as session:
+            repo = self._document_repo_factory(session)
+            outbox: OutboxRepositoryPort = self._outbox_repo_factory(session)
             try:
-                await repo.update_status(document_id, "PARSING")
-                await repo.delete_chunks(document_id)
+                # 1) Dedup: record this event in the SAME transaction. A
+                # duplicate redelivery returns False -> ack without re-doing work.
+                newly_recorded = await outbox.record_processed_event(
+                    event_id, document_id, "document.parse"
+                )
+                if not newly_recorded:
+                    logger.info(
+                        "parse event_id=%s already processed; ack no-op",
+                        event_id,
+                    )
+                    await session.commit()
+                    return
 
-                from copilot.infrastructure.minio.client import minio_client
+                # 2) Stale-version guard: reject a redelivery whose version is
+                # older than the current document version. Ack without mutation.
+                if await outbox.is_stale_event(document_id, event_version):
+                    logger.warning(
+                        "stale event event_id=%s document_id=%s event_version=%s; "
+                        "ack without mutation",
+                        event_id,
+                        document_id,
+                        event_version,
+                    )
+                    await session.commit()
+                    return
 
-                file_bytes = await minio_client.download(object_key)
+                # 3) The actual parse work (idempotent: delete + re-insert).
+                storage = self._get_storage()
+                file_bytes = await storage.download(object_key)
+
+                from copilot.application.document.chunker import build_chunk_specs
+                from copilot.application.document.parsers import extract_text
+
                 text = await extract_text(file_bytes, file_type)
-                chunks_text = split_text(text)
+                specs = build_chunk_specs(
+                    text,
+                    strategy=settings.CHUNKING_STRATEGY,
+                    parent_size=settings.PARENT_CHUNK_SIZE,
+                    child_size=settings.CHILD_CHUNK_SIZE,
+                    child_overlap=settings.CHILD_CHUNK_OVERLAP,
+                    semantic_threshold=settings.SEMANTIC_BOUNDARY_THRESHOLD,
+                    semantic_min_size=settings.SEMANTIC_MIN_CHUNK_SIZE,
+                )
 
+                await repo.delete_chunks(document_id)
+                chunk_ids = [str(uuid4()) for _ in specs]
+                parent_ids = {
+                    spec.parent_group: chunk_ids[index]
+                    for index, spec in enumerate(specs)
+                    if spec.chunk_type == "parent" and spec.parent_group is not None
+                }
                 chunks = [
                     DocumentChunkModel(
-                        id=str(uuid4()),
+                        id=chunk_ids[index],
                         document_id=document_id,
                         chunk_index=index,
-                        chunk_text=chunk_text,
-                        chunk_hash=hashlib.sha256(chunk_text.encode("utf-8")).hexdigest(),
+                        chunk_text=spec.text,
+                        chunk_hash=hashlib.sha256(
+                            spec.text.encode("utf-8")
+                        ).hexdigest(),
+                        chunk_type=spec.chunk_type,
+                        parent_chunk_id=(
+                            parent_ids.get(spec.parent_group)
+                            if spec.chunk_type == "child"
+                            else None
+                        ),
+                        chunk_strategy=spec.strategy,
+                        chunk_metadata=spec.metadata,
                     )
-                    for index, chunk_text in enumerate(chunks_text)
+                    for index, spec in enumerate(specs)
                 ]
                 if chunks:
                     await repo.add_chunks(chunks)
 
-                await repo.update_status(document_id, "PARSED")
+                # 4) Status: document is PROCESSING (set by upload); parse work
+                # does not advance it - normalize to the existing enum so the
+                # CHECK constraint (t3) needs no PARSING/PARSED widening.
+
+                # 5) Transactional next stage: append a NEW outbox event for
+                # document.embed inside the SAME transaction. NEVER publish
+                # directly to the broker (closes the dual-write gap).
+                embed_event = build_next_event(
+                    document_id=document_id,
+                    document_version=event_version,
+                    event_type="document.embed",
+                    correlation_id=correlation_id,
+                    payload={
+                        "chunk_ids": [
+                            str(c.id) for c in chunks if c.chunk_type == "child"
+                        ],
+                        "chunk_strategy": settings.CHUNKING_STRATEGY,
+                    },
+                )
+                await outbox.append(embed_event)
+
                 await session.commit()
-
-                from copilot.infrastructure.rabbitmq.publisher import rabbitmq_publisher
-
-                await rabbitmq_publisher.publish(
-                    "document.embed",
-                    {"document_id": document_id, "chunk_ids": [str(chunk.id) for chunk in chunks]},
+                logger.info(
+                    "parse complete event_id=%s document_id=%s chunks=%d",
+                    event_id,
+                    document_id,
+                    len(chunks),
                 )
             except Exception:
-                logger.exception("Failed to parse document %s", document_id)
+                logger.exception(
+                    "parse failed event_id=%s document_id=%s", event_id, document_id
+                )
                 await session.rollback()
-                await repo.update_status(document_id, "FAILED")
-                await session.commit()
+                # Mark FAILED via the guarded transition on a FRESH session so
+                # the failure is durable even if the work transaction rolled back.
+                await self._failure_marker(document_id)
                 raise
+
+
+async def _mark_failed(
+    session_factory: async_sessionmaker[Any], document_id: str
+) -> None:
+    """Transition the document to FAILED on a fresh session.
+
+    Used in the except branch after the work transaction rolled back, so the
+    failure is durable. Swallows transition errors (e.g. already DELETED) -
+    the originating exception is re-raised by the caller regardless.
+    """
+    try:
+        async with session_factory() as session:
+            repo = _document_repo(session)
+            await repo.update_status_transitioned(document_id, DocumentStatus.FAILED)
+            await session.commit()
+    except Exception:  # noqa: BLE001 - failure-marking must not mask the cause
+        logger.warning(
+            "could not mark document %s FAILED after parse failure", document_id
+        )
+
+
+def _document_repo(session: Any) -> Any:
+    """Local DocumentRepository accessor bound to the SAME session as outbox.
+
+    Keeps the dedup write + chunk writes + status transition in ONE transaction.
+    """
+    from copilot.infrastructure.repositories.document import DocumentRepository
+
+    return DocumentRepository(session)
+
+
+__all__ = ["DocumentParseConsumer"]

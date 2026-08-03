@@ -1,148 +1,375 @@
-"""Unit tests for ChatService — tests business logic with mocked repository."""
+"""Unit tests for ChatService - tests business logic with mocked repository.
+
+These tests exercise ``ChatService`` through its application ports (a fake
+``UnitOfWork`` exposing a ``ChatRepositoryPort``), so no SQLAlchemy / Redis /
+concrete infrastructure is imported. They assert the same business behavior the
+original tests covered (session creation, listing, get/not-found, chat saving
+user+assistant messages, streaming events) against the post-clean-architecture
+``ChatService`` API (``self._chat_repo`` via the injected UoW, DTO returns).
+
+The service no longer exposes a public ``repo`` attribute (persistence flows
+through ``self._uow.chat_repo``); tests therefore inject an in-memory fake UoW
+rather than a bare :class:`AsyncMock`.
+"""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
-from copilot.application.chat.service import ChatService, SUMMARY_THRESHOLD
+from copilot.application.chat.dto import ChatMessageDTO, ChatSessionDTO
+from copilot.application.chat.service import SUMMARY_THRESHOLD, ChatService
 from copilot.domain.chat.exceptions import SessionNotFoundError
-from copilot.infrastructure.database.models.chat import ChatMessageModel, ChatSessionModel
+
+
+# ---------------------------------------------------------------------------
+# In-memory fakes (ports)
+# ---------------------------------------------------------------------------
+@dataclass
+class _StoredMessage:
+    dto: ChatMessageDTO
+    order: int
+
+
+class _FakeChatRepo:
+    def __init__(self) -> None:
+        self._sessions: dict[str, ChatSessionDTO] = {}
+        self._messages: dict[str, _StoredMessage] = {}
+        self._counter = 0
+
+    async def create_session(self, chat_session: ChatSessionDTO) -> ChatSessionDTO:
+        self._sessions[chat_session.id] = chat_session
+        return chat_session
+
+    async def get_session(self, session_id: str) -> ChatSessionDTO | None:
+        return self._sessions.get(session_id)
+
+    async def list_sessions(
+        self, user_id: str, offset: int = 0, limit: int = 20
+    ) -> list[ChatSessionDTO]:
+        items = [s for s in self._sessions.values() if s.user_id == user_id]
+        return items[offset : offset + limit]
+
+    async def delete_session(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+        self._messages = {
+            message_id: stored
+            for message_id, stored in self._messages.items()
+            if stored.dto.session_id != session_id
+        }
+
+    async def add_message(self, message: ChatMessageDTO) -> ChatMessageDTO:
+        self._counter += 1
+        self._messages[message.id] = _StoredMessage(dto=message, order=self._counter)
+        return message
+
+    async def get_messages(self, session_id: str, limit: int = 50) -> list[ChatMessageDTO]:
+        msgs = [
+            m.dto
+            for m in sorted(self._messages.values(), key=lambda x: x.order)
+            if m.dto.session_id == session_id
+        ]
+        return msgs[-limit:] if limit < len(msgs) else msgs
+
+    async def get_message_by_id(self, message_id: str) -> ChatMessageDTO | None:
+        stored = self._messages.get(message_id)
+        return stored.dto if stored else None
+
+    async def get_preceding_user_message(
+        self, session_id: str, message_id: str
+    ) -> ChatMessageDTO | None:
+        target = self._messages.get(message_id)
+        if target is None:
+            return None
+        candidates = [
+            m
+            for m in sorted(self._messages.values(), key=lambda x: x.order)
+            if m.dto.session_id == session_id
+            and m.dto.role == "user"
+            and m.order < target.order
+        ]
+        return candidates[-1].dto if candidates else None
+
+    async def update_session_summary(self, session_id: str, summary: str) -> None:
+        session = self._sessions.get(session_id)
+        if session is not None:
+            self._sessions[session_id] = ChatSessionDTO(
+                id=session.id,
+                user_id=session.user_id,
+                title=session.title,
+                summary=summary,
+                created_at=session.created_at,
+                updated_at=session.updated_at,
+            )
+
+
+class _FakeUnitOfWork:
+    def __init__(self, chat_repo: _FakeChatRepo) -> None:
+        self.chat_repo = chat_repo
+        self.commits = 0
+        self.rollbacks = 0
+
+    async def __aenter__(self) -> _FakeUnitOfWork:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+@dataclass
+class _RagResult:
+    answer: str
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    trace_id: str | None = None
+    engine: str = "rag"
+
+
+@dataclass
+class _RagEvent:
+    type: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class _FakeRagEngine:
+    def __init__(
+        self,
+        result: _RagResult | None = None,
+        events: list[_RagEvent] | None = None,
+    ) -> None:
+        self._result = result
+        self._events = events or []
+
+    async def query(
+        self, question: str, user_id: str, session_id: str,
+        *, strategy_name: str | None = None,
+    ) -> _RagResult:
+        return self._result or _RagResult(answer="")
+
+    async def stream_query(
+        self, question: str, user_id: str, session_id: str,
+        *, strategy_name: str | None = None,
+    ) -> AsyncIterator[_RagEvent]:
+        for ev in self._events:
+            yield ev
+
+
+class _SeqId:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def new_id(self) -> str:
+        self.n += 1
+        return f"id-{self.n}"
+
+
+class _RecordingLlm:
+    def __init__(self, response: str) -> None:
+        self._response = response
+
+    async def ainvoke(self, prompt: Any, **_: Any) -> str:
+        return self._response
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def chat_repo() -> _FakeChatRepo:
+    return _FakeChatRepo()
 
 
 @pytest.fixture
-def mock_session() -> AsyncMock:
-    return AsyncMock()
+def uow(chat_repo: _FakeChatRepo) -> _FakeUnitOfWork:
+    return _FakeUnitOfWork(chat_repo)
 
 
 @pytest.fixture
-def service(mock_session: AsyncMock) -> ChatService:
-    return ChatService(mock_session)
+def ids() -> _SeqId:
+    return _SeqId()
 
 
 @pytest.fixture
-def sample_session() -> ChatSessionModel:
-    return ChatSessionModel(
-        id=str(uuid4()),
-        user_id="user123",
-        title="Test Session",
-        summary="",
+def llm() -> _RecordingLlm:
+    return _RecordingLlm("LLM 兜底回复")
+
+
+@pytest.fixture
+def service(
+    uow: _FakeUnitOfWork,
+    ids: _SeqId,
+    llm: _RecordingLlm,
+) -> ChatService:
+    return ChatService(
+        uow,
+        cache=None,
+        llm_factory=lambda: llm,
+        rag_engine_factory=lambda: _FakeRagEngine(),
+        ids=ids,
     )
 
 
+@pytest.fixture
+def sample_session_dto() -> ChatSessionDTO:
+    return ChatSessionDTO(id="sess-1", user_id="user123", title="Test Session", summary=None)
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
 class TestCreateSession:
-    async def test_create_session(self, service: ChatService, sample_session: ChatSessionModel) -> None:
-        service.repo.create_session = AsyncMock(return_value=sample_session)
+    async def test_create_session(
+        self, service: ChatService, chat_repo: _FakeChatRepo, sample_session_dto: ChatSessionDTO
+    ) -> None:
         session = await service.create_session("user123", "Test Session")
         assert session.title == "Test Session"
         assert session.user_id == "user123"
-        service.repo.create_session.assert_called_once()
+        # Persisted via the repo port.
+        assert (await chat_repo.get_session(session.id)) is not None
 
     async def test_create_session_default_title(self, service: ChatService) -> None:
-        session_id = str(uuid4())
-        default_session = ChatSessionModel(id=session_id, user_id="user123", title="New Chat")
-        service.repo.create_session = AsyncMock(return_value=default_session)
         session = await service.create_session("user123")
         assert session.title == "New Chat"
 
 
 class TestListSessions:
-    async def test_list_sessions(self, service: ChatService, sample_session: ChatSessionModel) -> None:
-        service.repo.list_sessions = AsyncMock(return_value=[sample_session])
+    async def test_list_sessions(
+        self, service: ChatService, chat_repo: _FakeChatRepo, sample_session_dto: ChatSessionDTO
+    ) -> None:
+        await chat_repo.create_session(sample_session_dto)
         sessions = await service.list_sessions("user123")
         assert len(sessions) == 1
         assert sessions[0].title == "Test Session"
 
 
+class TestDeleteSession:
+    async def test_delete_owned_session_and_messages(
+        self,
+        service: ChatService,
+        chat_repo: _FakeChatRepo,
+        sample_session_dto: ChatSessionDTO,
+    ) -> None:
+        await chat_repo.create_session(sample_session_dto)
+        await chat_repo.add_message(
+            ChatMessageDTO(
+                id="message-1",
+                session_id=sample_session_dto.id,
+                role="user",
+                content="temporary",
+            )
+        )
+
+        await service.delete_session_for_user(sample_session_dto.id, "user123")
+
+        assert await chat_repo.get_session(sample_session_dto.id) is None
+        assert await chat_repo.get_messages(sample_session_dto.id) == []
+
+    async def test_delete_cross_user_session_is_not_found(
+        self,
+        service: ChatService,
+        chat_repo: _FakeChatRepo,
+        sample_session_dto: ChatSessionDTO,
+    ) -> None:
+        await chat_repo.create_session(sample_session_dto)
+
+        with pytest.raises(SessionNotFoundError):
+            await service.delete_session_for_user(sample_session_dto.id, "other-user")
+
+        assert await chat_repo.get_session(sample_session_dto.id) is not None
+
+
 class TestGetSession:
-    async def test_get_session_found(self, service: ChatService, sample_session: ChatSessionModel) -> None:
-        service.repo.get_session = AsyncMock(return_value=sample_session)
-        session = await service.get_session(sample_session.id)
+    async def test_get_session_found(
+        self, service: ChatService, chat_repo: _FakeChatRepo, sample_session_dto: ChatSessionDTO
+    ) -> None:
+        await chat_repo.create_session(sample_session_dto)
+        session = await service.get_session(sample_session_dto.id)
         assert session.title == "Test Session"
 
     async def test_get_session_not_found(self, service: ChatService) -> None:
-        service.repo.get_session = AsyncMock(return_value=None)
         with pytest.raises(SessionNotFoundError):
             await service.get_session("nonexistent-id")
 
 
 class TestChat:
-    @patch("copilot.rag.engines.get_rag_engine")
-    async def test_chat_saves_messages_and_returns_response(self, mock_get_engine, service: ChatService) -> None:
-        session_id = str(uuid4())
+    async def test_chat_saves_messages_and_returns_response(
+        self,
+        uow: _FakeUnitOfWork,
+        chat_repo: _FakeChatRepo,
+        ids: _SeqId,
+        llm: _RecordingLlm,
+    ) -> None:
+        session_id = "sess-1"
 
-        # Mock RAG engine
-        mock_engine = AsyncMock()
-        mock_engine.query = AsyncMock(
-            return_value=AsyncMock(
+        # Mock RAG engine returns a usable answer.
+        rag = _FakeRagEngine(
+            result=_RagResult(
                 answer="Mock RAG response",
                 sources=[],
-                faithfulness_score=0.9,
                 trace_id="test-trace-123",
                 engine="langgraph",
             )
         )
-        mock_get_engine.return_value = mock_engine
+        svc = ChatService(
+            uow, cache=None, llm_factory=lambda: llm, rag_engine_factory=lambda: rag, ids=ids
+        )
 
-        # Mock message saving
-        saved_messages: list[ChatMessageModel] = []
+        result = await svc.chat(session_id, "Hello", "user123")
 
-        async def mock_add_message(msg: ChatMessageModel) -> ChatMessageModel:
-            saved_messages.append(msg)
-            return msg
+        # Should have saved user + assistant messages.
+        messages = await chat_repo.get_messages(session_id)
+        assert len(messages) == 2
+        assert messages[0].role == "user"
+        assert messages[0].content == "Hello"
+        assert messages[1].role == "assistant"
+        assert "Mock RAG response" in messages[1].content
 
-        service.repo.add_message = AsyncMock(side_effect=mock_add_message)
-        service.repo.get_messages = AsyncMock(return_value=[])
-
-        result = await service.chat(session_id, "Hello", "user123")
-
-        # Should have saved user + assistant messages
-        assert len(saved_messages) == 2
-        assert saved_messages[0].role == "user"
-        assert saved_messages[0].content == "Hello"
-        assert saved_messages[1].role == "assistant"
-        assert "Mock RAG response" in saved_messages[1].content
-
-        # Response should contain expected fields
+        # Response should contain expected fields.
         assert "message_id" in result
         assert "content" in result
         assert result["session_id"] == session_id
         assert result["trace_id"] == "test-trace-123"
+        assert result["engine"] == "langgraph"
 
 
 class TestStreamChat:
-    @patch("copilot.rag.engines.get_rag_engine")
-    async def test_stream_chat_yields_events(self, mock_get_engine, service: ChatService) -> None:
-        session_id = str(uuid4())
+    async def test_stream_chat_yields_events(
+        self,
+        uow: _FakeUnitOfWork,
+        chat_repo: _FakeChatRepo,
+        ids: _SeqId,
+        llm: _RecordingLlm,
+    ) -> None:
+        session_id = "sess-1"
 
-        # Mock RAG engine - stream_query yields RAGStreamEvent-like objects
-        mock_engine = AsyncMock()
+        rag = _FakeRagEngine(
+            events=[
+                _RagEvent("token", {"content": "Hello"}),
+                _RagEvent("token", {"content": " world"}),
+                _RagEvent("done", {"trace_id": "test-trace-456"}),
+            ]
+        )
+        svc = ChatService(
+            uow, cache=None, llm_factory=lambda: llm, rag_engine_factory=lambda: rag, ids=ids
+        )
 
-        class MockEvent:
-            def __init__(self, event_type: str, data: dict):
-                self.type = event_type
-                self.data = data
-
-        async def mock_stream(question: str, user_id: str, session_id: str):
-            yield MockEvent("token", {"content": "Hello"})
-            yield MockEvent("token", {"content": " world"})
-            yield MockEvent("done", {"trace_id": "test-trace-456"})
-
-        mock_engine.stream_query = mock_stream
-        mock_get_engine.return_value = mock_engine
-
-        service.repo.add_message = AsyncMock(return_value=AsyncMock())
-
-        chunks = []
-        async for chunk in service.stream_chat(session_id, "Hello", "user123"):
+        chunks: list[dict[str, Any]] = []
+        async for chunk in svc.stream_chat(session_id, "Hello", "user123"):
             chunks.append(chunk)
 
-        # Should yield token + done events
+        # Should yield token + terminal events.
         assert len(chunks) >= 2
-        assert chunks[0]["event"] == "token"
-        assert chunks[-1]["event"] in ("done", "message_saved")
+        types = [c["event"] for c in chunks]
+        assert "token" in types
+        assert types[-1] in ("done", "message_saved")
 
 
 class TestSummaryThreshold:

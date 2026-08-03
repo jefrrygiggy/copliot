@@ -13,7 +13,7 @@ CHAT_PROMPT = "你是一个友好的企业知识助手。请简洁地回答用�
 
 class ChatNode:
     def __init__(self) -> None:
-        self.llm = get_chat_llm(temperature=0.7)
+        self.llm = get_chat_llm(temperature=0.7, streaming=True)
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -24,6 +24,6 @@ class ChatNode:
                 ]
             )
             answer = extract_text(response)
-        except Exception as e:
-            answer = f"你好！我是企业知识助手。有什么可以帮您？"
+        except Exception:
+            answer = "你好！我是企业知识助手。有什么可以帮您？"
         return {**state, "answer": answer, "faithfulness_score": 1.0}

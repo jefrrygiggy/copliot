@@ -41,6 +41,7 @@ pip-delete-this-directory.txt
 htmlcov/
 .tox/
 .nox/
+runs/
 
 # MyPy
 .mypy_cache/
@@ -65,6 +66,11 @@ desktop.ini
 # Docker volumes / local data
 docker/volumes/
 data/
+docker-compose.override.yml
+_middleware_deploy.yml
+
+# Local AI assistant state
+.claude/
 
 # Alembic (keep structure, but ignore local dev dbs inside)
 # migrations/ is committed

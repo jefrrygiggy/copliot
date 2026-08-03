@@ -2,14 +2,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from copilot.config import settings
 
-# asyncpg native pool: pass pool settings via connect_args so concurrent
-# tool execution in tests does not exhaust the connection limit.
+# MySQL 8 / asyncmy pool. ``pool_pre_ping`` discards stale connections after
+# server wait_timeout and ``pool_recycle`` refreshes long-lived worker handles.
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
-    connect_args={
-        "statement_cache_size": 0,
-    },
     pool_size=20,
     max_overflow=30,
     pool_pre_ping=True,

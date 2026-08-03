@@ -12,7 +12,7 @@
 
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("up", "down", "reset", "status", "logs", "health", "psql", "redis")]
+    [ValidateSet("up", "down", "reset", "status", "logs", "health", "mysql", "redis")]
     [string]$Command
 )
 
@@ -58,40 +58,32 @@ switch ($Command) {
     "health" {
         Write-Header "Health checks"
 
-        Write-Host "[1/6] PostgreSQL..." -NoNewline
-        docker exec copilot-postgres pg_isready -U copilot 2>$null
+        Write-Host "[1/5] MySQL..." -NoNewline
+        docker exec copilot-mysql mysqladmin ping -h localhost -u copilot -pcopilot --silent 2>$null
         if ($LASTEXITCODE -eq 0) { Write-Host " OK" -ForegroundColor Green } else { Write-Host " FAIL" -ForegroundColor Red }
 
-        Write-Host "[2/6] Redis..." -NoNewline
+        Write-Host "[2/5] Redis..." -NoNewline
         $r = docker exec copilot-redis redis-cli ping 2>$null
         if ($r -eq "PONG") { Write-Host " OK" -ForegroundColor Green } else { Write-Host " FAIL" -ForegroundColor Red }
 
-        Write-Host "[3/6] RabbitMQ..." -NoNewline
+        Write-Host "[3/5] RabbitMQ..." -NoNewline
         docker exec copilot-rabbitmq rabbitmq-diagnostics -q check_running 2>$null
         if ($LASTEXITCODE -eq 0) { Write-Host " OK" -ForegroundColor Green } else { Write-Host " FAIL" -ForegroundColor Red }
 
-        Write-Host "[4/6] MinIO..." -NoNewline
+        Write-Host "[4/5] MinIO..." -NoNewline
         docker exec copilot-minio mc ready local 2>$null
         if ($LASTEXITCODE -eq 0) { Write-Host " OK" -ForegroundColor Green } else { Write-Host " FAIL" -ForegroundColor Red }
 
-        Write-Host "[5/6] Elasticsearch..." -NoNewline
+        Write-Host "[5/5] Milvus..." -NoNewline
         try {
-            $es = Invoke-RestMethod "http://localhost:9200/_cluster/health" -TimeoutSec 5
-            Write-Host " $($es.status)" -ForegroundColor ($(if ($es.status -eq "green" -or $es.status -eq "yellow") { "Green" } else { "Red" }))
-        } catch {
-            Write-Host " FAIL" -ForegroundColor Red
-        }
-
-        Write-Host "[6/6] Milvus..." -NoNewline
-        try {
-            $null = Invoke-WebRequest "http://localhost:9091/healthz" -TimeoutSec 5 -UseBasicParsing
+            $null = Invoke-WebRequest "http://localhost:29091/healthz" -TimeoutSec 5 -UseBasicParsing
             Write-Host " OK" -ForegroundColor Green
         } catch {
             Write-Host " FAIL" -ForegroundColor Red
         }
     }
-    "psql" {
-        docker exec -it copilot-postgres psql -U copilot -d copilot
+    "mysql" {
+        docker exec -it copilot-mysql mysql -u copilot -pcopilot copilot
     }
     "redis" {
         docker exec -it copilot-redis redis-cli

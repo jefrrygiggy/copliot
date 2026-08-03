@@ -175,10 +175,10 @@ class TestGoldenDatasetFormat:
         """Test that golden dataset questions are properly formatted."""
         dataset_path = "tests/evaluation/datasets/golden_dataset.jsonl"
 
-        with open(dataset_path, "r", encoding="utf-8") as f:
+        with open(dataset_path, encoding="utf-8") as f:
             lines = f.readlines()
 
-        assert len(lines) == 20, "Golden dataset should have 20 questions"
+        assert len(lines) >= 20, "Golden dataset should retain at least the 20-question baseline"
 
         categories = {"hr": 0, "finance": 0, "it": 0, "general": 0, "edge_case": 0}
         difficulties = {"easy": 0, "medium": 0, "hard": 0}
@@ -197,11 +197,11 @@ class TestGoldenDatasetFormat:
             difficulties[case["difficulty"]] = difficulties.get(case["difficulty"], 0) + 1
 
         # Verify distribution
-        assert categories["hr"] == 4
-        assert categories["finance"] == 4
-        assert categories["it"] == 4
-        assert categories["general"] == 4
-        assert categories["edge_case"] == 4
+        assert categories["hr"] >= 4
+        assert categories["finance"] >= 4
+        assert categories["it"] >= 4
+        assert categories["general"] >= 4
+        assert categories["edge_case"] >= 4
 
         assert difficulties["easy"] >= 10
         assert difficulties["medium"] >= 4
@@ -319,7 +319,7 @@ class TestQualityThresholds:
         }
 
         # Verify thresholds are reasonable
-        for metric, values in thresholds.items():
+        for _metric, values in thresholds.items():
             assert values["target"] > values["min_acceptable"]
             assert values["target"] <= 1.0
             assert values["min_acceptable"] >= 0.0

@@ -12,14 +12,16 @@ from llama_index.core import get_response_synthesizer
 from llama_index.core.query_engine import RetrieverQueryEngine
 from llama_index.core.response_synthesizers.type import ResponseMode
 
-from copilot.infrastructure.llamaindex.retriever import HybridLlamaRetriever
 from copilot.infrastructure.llamaindex.reranker import BGERerankPostprocessor
+from copilot.infrastructure.llamaindex.retriever import HybridLlamaRetriever
 
 
 def build_query_engine(
     similarity_top_k: int = 20,
     rerank_top_n: int = 8,
     user_id: str = "",
+    *,
+    streaming: bool = False,
 ) -> RetrieverQueryEngine:
     """Build a LlamaIndex RetrieverQueryEngine with hybrid retrieval + rerank.
 
@@ -51,15 +53,17 @@ def build_query_engine(
 
     # Get LLM for synthesizer - use LangChainLLM wrapper
     from llama_index.llms.langchain import LangChainLLM
+
     from copilot.infrastructure.langchain.llm import get_chat_llm
 
-    llm = LangChainLLM(llm=get_chat_llm(temperature=0, streaming=False))
+    llm = LangChainLLM(llm=get_chat_llm(temperature=0, streaming=streaming))
 
     # COMPACT mode: packs multiple text chunks into a single prompt,
     # reducing token waste. Falls back to refine if context is too long.
     synthesizer = get_response_synthesizer(
         response_mode=ResponseMode.COMPACT,
         use_async=True,
+        streaming=streaming,
         llm=llm,
     )
 

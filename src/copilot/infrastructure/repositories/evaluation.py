@@ -18,10 +18,20 @@ class EvaluationRepository:
         await self.session.flush()
         return dataset
 
-    async def list_datasets(self, offset: int = 0, limit: int = 100) -> list[EvaluationDatasetModel]:
-        result = await self.session.execute(
-            select(EvaluationDatasetModel).offset(offset).limit(limit)
-        )
+    async def list_datasets(
+        self,
+        offset: int = 0,
+        limit: int = 100,
+        *,
+        tenant_id: str | None = None,
+        category: str | None = None,
+    ) -> list[EvaluationDatasetModel]:
+        query = select(EvaluationDatasetModel)
+        if tenant_id is not None:
+            query = query.where(EvaluationDatasetModel.tenant_id == tenant_id)
+        if category is not None:
+            query = query.where(EvaluationDatasetModel.category == category)
+        result = await self.session.execute(query.offset(offset).limit(limit))
         return list(result.scalars().all())
 
     async def get_dataset(self, dataset_id: str) -> EvaluationDatasetModel | None:
@@ -35,9 +45,53 @@ class EvaluationRepository:
         await self.session.flush()
         return record
 
+    async def latest_category_score(
+        self, tenant_id: str | None, category: str
+    ) -> float | None:
+        """Return the mean composite score of the latest record per dataset."""
+
+        datasets = await self.list_datasets(
+            limit=1000, tenant_id=tenant_id, category=category
+        )
+        scores: list[float] = []
+        for dataset in datasets:
+            result = await self.session.execute(
+                select(EvaluationRecordModel)
+                .where(EvaluationRecordModel.dataset_id == dataset.id)
+                .order_by(EvaluationRecordModel.created_at.desc())
+                .limit(1)
+            )
+            record = result.scalar_one_or_none()
+            if record is not None:
+                scores.append(self.composite_score(record))
+        return round(sum(scores) / len(scores), 4) if scores else None
+
+    @staticmethod
+    def composite_score(record: EvaluationRecordModel) -> float:
+        values = (
+            record.recall_at_k,
+            record.mrr,
+            record.faithfulness,
+            record.context_precision,
+            record.answer_relevancy,
+            record.completeness,
+        )
+        return round(sum(float(value or 0) for value in values) / len(values), 4)
+
     async def get_history(self, limit: int = 20) -> list[EvaluationRecordModel]:
         result = await self.session.execute(
             select(EvaluationRecordModel)
+            .order_by(EvaluationRecordModel.created_at.desc())
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+    async def list_gap_records(
+        self, knowledge_gap_id: str, limit: int = 50
+    ) -> list[EvaluationRecordModel]:
+        result = await self.session.execute(
+            select(EvaluationRecordModel)
+            .where(EvaluationRecordModel.knowledge_gap_id == knowledge_gap_id)
             .order_by(EvaluationRecordModel.created_at.desc())
             .limit(limit)
         )

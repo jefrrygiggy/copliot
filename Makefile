@@ -53,9 +53,9 @@ status: ## Show status of all services
 logs: ## Tail logs from all services
 	$(DOCKER_COMPOSE) -f $(COMPOSE_FILE) -p $(PROJECT_NAME) logs -f
 
-.PHONY: logs-postgres
-logs-postgres: ## Tail PostgreSQL logs
-	$(DOCKER_COMPOSE) -f $(COMPOSE_FILE) -p $(PROJECT_NAME) logs -f postgres
+.PHONY: logs-mysql
+logs-mysql: ## Tail MySQL logs
+	$(DOCKER_COMPOSE) -f $(COMPOSE_FILE) -p $(PROJECT_NAME) logs -f mysql
 
 .PHONY: logs-redis
 logs-redis: ## Tail Redis logs
@@ -64,10 +64,6 @@ logs-redis: ## Tail Redis logs
 .PHONY: logs-rabbitmq
 logs-rabbitmq: ## Tail RabbitMQ logs
 	$(DOCKER_COMPOSE) -f $(COMPOSE_FILE) -p $(PROJECT_NAME) logs -f rabbitmq
-
-.PHONY: logs-es
-logs-es: ## Tail Elasticsearch logs
-	$(DOCKER_COMPOSE) -f $(COMPOSE_FILE) -p $(PROJECT_NAME) logs -f elasticsearch
 
 .PHONY: logs-milvus
 logs-milvus: ## Tail Milvus logs
@@ -79,12 +75,11 @@ logs-milvus: ## Tail Milvus logs
 
 .PHONY: health
 health: ## Check health of all services
-	@echo "PostgreSQL..." && docker exec copilot-postgres pg_isready -U copilot
+	@echo "MySQL..."      && docker exec copilot-mysql mysqladmin ping -h localhost -u copilot -pcopilot --silent
 	@echo "Redis..."      && docker exec copilot-redis    redis-cli ping
 	@echo "RabbitMQ..."   && docker exec copilot-rabbitmq rabbitmq-diagnostics -q check_running
 	@echo "MinIO..."      && docker exec copilot-minio    mc ready local
-	@echo "Elasticsearch..." && curl -sf http://localhost:9200/_cluster/health | jq -r '.status'
-	@echo "Milvus..."     && curl -sf http://localhost:9091/healthz
+	@echo "Milvus..."     && curl -sf http://localhost:29091/healthz
 
 # ----------------------------------------------------------------------------
 # Initialization
@@ -96,13 +91,9 @@ init-bucket: ## Create MinIO bucket manually
 	docker exec copilot-minio mc mb --ignore-existing local/copilot-documents
 	docker exec copilot-minio mc anonymous set download local/copilot-documents
 
-.PHONY: build-es-ik
-build-es-ik: ## Build custom Elasticsearch image with IK plugin
-	docker build -f docker/Dockerfile.elasticsearch -t copilot-elasticsearch:8.15.0-ik .
-
-.PHONY: psql
-psql: ## Open psql shell (PostgreSQL)
-	docker exec -it copilot-postgres psql -U copilot -d copilot
+.PHONY: mysql
+mysql: ## Open MySQL shell
+	docker exec -it copilot-mysql mysql -u copilot -pcopilot copilot
 
 .PHONY: redis-cli
 redis-cli: ## Open redis-cli shell
@@ -127,3 +118,58 @@ app-down: ## Stop full stack
 .PHONY: frontend
 frontend: ## Start the frontend dev server
 	cd frontend && npm run dev
+
+.PHONY: demo-seed
+demo-seed: ## Migrate and seed the full DB + MinIO + Milvus demo workspace
+	uv run alembic upgrade head
+	uv run python scripts/seed_demo.py
+
+.PHONY: demo-seed-db
+demo-seed-db: ## Seed relational demo data only (documents stay PROCESSING)
+	uv run alembic upgrade head
+	uv run python scripts/seed_demo.py --database-only
+
+.PHONY: demo-check
+demo-check: ## Validate the demo manifest without contacting infrastructure
+	uv run python scripts/seed_demo.py --dry-run
+
+.PHONY: demo-smoke
+demo-smoke: ## Verify seeded auth, ACL, dashboard, and gap APIs
+	uv run python scripts/demo_smoke.py
+
+.PHONY: demo-smoke-rag
+demo-smoke-rag: ## Run the demo smoke test including two paid/slow RAG queries
+	uv run python scripts/demo_smoke.py --rag
+
+.PHONY: demo-rag-matrix
+demo-rag-matrix: ## Run 11 real RAG fact, citation, and ACL cases
+	uv run python scripts/demo_rag_matrix.py
+
+# ----------------------------------------------------------------------------
+# Reliable pipeline workers (phase 3: parse -> embed -> index outbox)
+# ----------------------------------------------------------------------------
+
+.PHONY: worker
+worker: ## Run the consumer worker locally (parse/embed/index consumers)
+	uv run python -m copilot.workers.consumer_worker
+
+.PHONY: dispatcher
+dispatcher: ## Run the outbox dispatcher worker locally
+	uv run python -m copilot.workers.dispatcher_worker
+
+.PHONY: worker-check
+worker-check: ## Hermetic validation: both workers import + resolve topology without a network
+	uv run python -m copilot.workers.consumer_worker --check
+	uv run python -m copilot.workers.dispatcher_worker --check
+
+.PHONY: worker-up
+worker-up: ## Start the consumer + dispatcher worker services via compose
+	$(DOCKER_COMPOSE) -f docker-compose.yml -p copilot up -d consumer-worker dispatcher-worker
+
+.PHONY: worker-down
+worker-down: ## Stop the consumer + dispatcher worker services
+	$(DOCKER_COMPOSE) -f docker-compose.yml -p copilot stop consumer-worker dispatcher-worker
+
+.PHONY: worker-logs
+worker-logs: ## Tail consumer + dispatcher worker logs
+	$(DOCKER_COMPOSE) -f docker-compose.yml -p copilot logs -f consumer-worker dispatcher-worker

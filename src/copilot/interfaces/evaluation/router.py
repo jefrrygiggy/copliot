@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from typing import Annotated, Any
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,8 +18,8 @@ from copilot.application.evaluation.dto import (
 from copilot.application.evaluation.experiment import run_experiment
 from copilot.application.evaluation.service import EvaluationService
 from copilot.dependencies import get_db
-from copilot.infrastructure.database.models.user import UserModel
-from copilot.interfaces.users.router import get_current_user
+from copilot.domain.auth.value_objects import SecurityContext
+from copilot.interfaces.users.router import get_current_user, require_permission
 
 router = APIRouter(prefix="/evaluation", tags=["Evaluation"])
 
@@ -24,14 +27,16 @@ router = APIRouter(prefix="/evaluation", tags=["Evaluation"])
 @router.post("/datasets")
 async def create_dataset(
     req: DatasetCreateRequest,
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
+    ctx: Annotated[SecurityContext, Depends(require_permission("evaluation:run"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
     service = EvaluationService(db)
     dataset = await service.add_dataset(
         question=req.question,
         ground_truth=req.ground_truth,
         expected_documents=req.expected_documents,
+        tenant_id=ctx.tenant_id,
+        category=req.category,
     )
     await db.commit()
     return {
@@ -39,15 +44,16 @@ async def create_dataset(
         "question": dataset.question,
         "ground_truth": dataset.ground_truth,
         "expected_documents": dataset.expected_documents,
+        "category": dataset.category,
     }
 
 
 @router.post("/datasets/bulk")
 async def create_datasets_bulk(
     req: DatasetBulkCreateRequest,
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
+    ctx: Annotated[SecurityContext, Depends(require_permission("evaluation:run"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
     """Create multiple evaluation dataset items in a single request."""
     service = EvaluationService(db)
     created = []
@@ -56,6 +62,8 @@ async def create_datasets_bulk(
             question=item.question,
             ground_truth=item.ground_truth,
             expected_documents=item.expected_documents,
+            tenant_id=ctx.tenant_id,
+            category=item.category,
         )
         created.append(str(dataset.id))
     await db.commit()
@@ -68,9 +76,9 @@ async def create_datasets_bulk(
 
 @router.get("/metrics")
 async def evaluation_metrics(
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
     """Return aggregate RAG quality metrics for the dashboard."""
     service = EvaluationService(db)
     dashboard = await service.get_dashboard()
@@ -85,9 +93,9 @@ async def evaluation_metrics(
 
 @router.get("/datasets")
 async def list_datasets(
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> list[dict]:
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> list[dict[str, Any]]:
     service = EvaluationService(db)
     datasets = await service.repo.list_datasets(limit=100)
     return [
@@ -103,15 +111,19 @@ async def list_datasets(
 
 @router.post("/run")
 async def run_evaluation(
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
+    ctx: Annotated[SecurityContext, Depends(require_permission("evaluation:run"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
     service = EvaluationService(db)
-    records = await service.run_evaluation(str(user.id))
-    try:
-        await AuditLogService(db).record("evaluation_run", "evaluation", user_id=str(user.id))
-    except Exception:
-        pass
+    records = await service.run_evaluation(
+        ctx.user_id,
+        tenant_id=ctx.tenant_id,
+        acl_fingerprint=ctx.acl_fingerprint(),
+    )
+    with suppress(Exception):
+        await AuditLogService(db).record(
+            "evaluation_run", "evaluation", user_id=ctx.user_id
+        )
     await db.commit()
     return {
         "total": len(records),
@@ -135,10 +147,10 @@ async def run_evaluation(
 
 @router.get("/history")
 async def evaluation_history(
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
     limit: int = 20,
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     service = EvaluationService(db)
     records = await service.get_history(limit)
     return [
@@ -160,9 +172,9 @@ async def evaluation_history(
 
 @router.get("/dashboard", response_model=DashboardResponse)
 async def dashboard(
-    user: UserModel = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
     service = EvaluationService(db)
     return await service.get_dashboard()
 
@@ -175,21 +187,21 @@ class ExperimentRequest(BaseModel):
 @router.post("/experiment")
 async def run_rag_experiment(
     req: ExperimentRequest,
-    user: UserModel = Depends(get_current_user),
-) -> dict:
+    ctx: Annotated[SecurityContext, Depends(require_permission("evaluation:run"))],
+) -> dict[str, Any]:
     """Run 4 retrieval strategies on the same question for comparison."""
     from copilot.application.document.acl_service import ACLService
     from copilot.infrastructure.database.connection import async_session_factory
 
     accessible_doc_ids = None
     async with async_session_factory() as session:
-        acl = await ACLService(session).build_filter(str(user.id))
+        acl = await ACLService(session).build_filter(ctx.user_id)
         if not acl.is_admin:
             accessible_doc_ids = acl.accessible_document_ids
 
     result = await run_experiment(
         question=req.question,
-        user_id=str(user.id),
+        user_id=ctx.user_id,
         top_k=req.top_k,
         accessible_doc_ids=accessible_doc_ids,
     )

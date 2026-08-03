@@ -1,6 +1,8 @@
 # Enterprise Knowledge Copilot — 用户手册
 
 > 版本：v1.0 | 更新日期：2026-07-01
+>
+> 注意：本文是早期 UI 操作手册，部分端口和 Elasticsearch 描述已过时。当前启动、知识库演示与架构请以 [START.md](../../START.md)、[DEMO_KNOWLEDGE_BASE.md](../DEMO_KNOWLEDGE_BASE.md) 和 [INTERVIEW_GUIDE.md](../INTERVIEW_GUIDE.md) 为准；当前词法检索为 PostgreSQL chunks + `rank_bm25` + `jieba`，不需要 Elasticsearch/Kibana。
 
 ---
 
@@ -42,7 +44,7 @@
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────────┐
 │   Frontend   │────▶│   FastAPI    │────▶│   RAG Engine     │
-│  React+Tailwind│    │   Backend    │     │ LangGraph/LlamaIndex│
+│ Vue3+TypeScript│    │   Backend    │     │ LangGraph/LlamaIndex│
 └──────────────┘     └──────┬───────┘     └────────┬─────────┘
                             │                       │
                      ┌──────▼───────┐        ┌──────▼───────┐
@@ -128,10 +130,10 @@ npm run dev
 
 | 字段 | 默认值 |
 |------|--------|
-| 用户名 | `admin` |
-| 密码 | `admin123` |
+| 用户名 | `admin_demo` |
+| 密码 | `Demo@2026!` |
 
-> 首次登录后请立即修改密码（见 [设置](#11-设置)）。
+> 该账户由 `uv run python scripts/seed_demo.py --prune-legacy-demo` 创建，仅用于本地演示。
 
 ---
 
@@ -139,7 +141,7 @@ npm run dev
 
 ### 3.1 注册
 
-点击登录页 "Sign Up" 注册新账号：
+当前前端只提供登录入口；注册新账号请调用 API：
 
 ```
 POST /api/v1/auth/register
@@ -155,8 +157,8 @@ POST /api/v1/auth/register
 ```
 POST /api/v1/auth/login
 {
-  "username": "admin",
-  "password": "admin123"
+  "username": "admin_demo",
+  "password": "Demo@2026!"
 }
 ```
 
@@ -170,7 +172,7 @@ POST /api/v1/auth/login
 
 ### 3.4 退出登录
 
-点击左下角头像 → "Sign Out"。Token 立即失效。
+点击顶部导航右侧的退出图标。Token 立即失效。
 
 ---
 
@@ -272,14 +274,23 @@ POST /api/v1/auth/login
 
 > 无权限的用户在检索时无法看到该文档。
 
-### 6.5 删除文档
+### 6.5 管理用户和角色权限（管理员）
+
+管理员登录后，左侧会出现 **系统管理 → 权限管理**：
+
+- 在“用户授权”中配置用户的部门、一个或多个角色以及账户启停状态。
+- 在“角色权限”中维护每个角色拥有的权限集合。
+- 系统禁止管理员停用自己或移除自己的 `ADMIN` 角色，避免误操作锁死后台。
+- 所有授权变更均由后端再次校验管理员身份，并记录审计日志。
+
+### 6.6 删除文档
 
 点击 **"Delete"** 移除文档及其向量索引。
 
-### 6.6 通过 API 上传
+### 6.7 通过 API 上传
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/documents/upload \
+curl -X POST http://localhost:8000/api/v1/documents/upload \
   -H "Authorization: Bearer $TOKEN" \
   -F "file=@/path/to/document.pdf"
 ```
@@ -292,30 +303,34 @@ curl -X POST http://localhost:3000/api/v1/documents/upload \
 
 知识缺口是系统自动检测到的"用户频繁问但回答不好/无结果"的问题领域。帮助运营团队持续补充知识库。
 
-### 7.2 Gap 严重级别
+### 7.2 优先级评分
 
-| 级别 | 颜色 | 含义 |
-|------|------|------|
-| Low | 偶发，不影响核心业务 |
-| Medium | 偶尔出现，影响部分用户 |
-| High | 频繁出现，影响较多用户 |
-| Critical | 高频出现，严重影响使用 |
+```text
+priority_score = question_count × failure_rate × business_weight
+```
+
+页面顶部自动展示当前租户得分最高的 Top N。`business_weight` 由知识运营在
+分级时设置，适合区分财务结算、合规等核心业务与普通内部问答。
 
 ### 7.3 Gap 状态流转
 
 ```
-Open → Investigating → Resolved
+OPEN → IN_PROGRESS → VERIFYING → ARCHIVED
+                         └─ quality gate failed → IN_PROGRESS
 ```
 
-- **Open**：待处理
-- **Investigating**：已安排人员补充知识
-- **Resolved**：已补充文档，质量指标恢复
+- **OPEN**：待处理
+- **IN_PROGRESS**：已经分级并开始补充知识
+- **VERIFYING**：正在运行当前租户/类目的定向评测
+- **ARCHIVED**：最新质量达到目标且较基线有足够提升，由系统自动归档
 
 ### 7.4 查看与处理
 
-1. 进入 **Gaps** 页面
-2. 点击 Gap 查看详情（样本查询、频率趋势）
-3. 点击 **"Mark Resolved"** 标记已解决
+1. 进入 **内容待办** 页面，从 Top N 队列选择一个问题。
+2. 点击“治理并验证”，设置业务权重、评测类目、目标质量和最小提升幅度。
+3. 选择已完成索引的补充文档，并录入业务确认的标准答案。
+4. 系统创建 Golden Case、重跑该类目并记录基线与最新综合分。
+5. 两项质量门禁都通过时自动归档；否则任务继续保留，不允许伪完成。
 
 ---
 
@@ -489,7 +504,7 @@ Authorization: Bearer $TOKEN
 ### Q: 服务启动后页面白屏？
 
 1. 检查前端是否正常运行在 http://localhost:5173
-2. 检查后端是否运行在 http://localhost:3000
+2. 检查后端是否运行在 http://localhost:8000
 3. 清除浏览器缓存和 localStorage
 4. 检查控制台（F12）是否有 JS 错误
 
@@ -536,7 +551,7 @@ Authorization: Bearer $TOKEN
 | RabbitMQ Management | http://localhost:25673 (copilot / copilot) |
 | Kibana | http://localhost:25601 |
 | Milvus HTTP | http://localhost:29091/healthz |
-| Prometheus Metrics | http://localhost:3000/metrics |
+| Prometheus Metrics | http://localhost:8000/metrics |
 
 ### C. 联系方式
 

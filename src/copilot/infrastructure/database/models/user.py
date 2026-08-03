@@ -1,7 +1,7 @@
-from sqlalchemy import Column, ForeignKey, SmallInteger, String, Table
+from sqlalchemy import Column, ForeignKey, Integer, SmallInteger, String, Table
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from copilot.infrastructure.database.models.base import Base, UUIDMixin, TimestampMixin
+from copilot.infrastructure.database.models.base import Base, TimestampMixin, UUIDMixin
 
 user_roles = Table(
     "user_roles",
@@ -17,6 +17,7 @@ class UserModel(Base, UUIDMixin, TimestampMixin):
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     email: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
+    credential_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     department_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("departments.id"))
     status: Mapped[int] = mapped_column(SmallInteger, default=1)
 

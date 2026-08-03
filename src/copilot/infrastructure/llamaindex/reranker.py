@@ -8,7 +8,6 @@ Wraps the project's existing BGE cross-encoder reranker as a LlamaIndex
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode

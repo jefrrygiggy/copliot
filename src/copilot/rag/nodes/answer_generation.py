@@ -2,31 +2,101 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
+from copilot.rag.acl import filter_by_acl
 from copilot.rag.context_builder import pack_context
 from copilot.rag.security import detect_injection, mask_sensitive
 
-ANSWER_PROMPT = """你是一个企业知识助手。基于检索到的文档内容回答用户问题。
+logger = logging.getLogger(__name__)
+
+ANSWER_PROMPT = """你是一个企业知识助手。严格基于检索到的文档内容回答用户问题。
 
 要求：
-1. 只根据提供的文档内容回答，禁止编造
-2. 引用来源时使用 [1] [2] 这样的编号标记
-3. 如果文档内容不足以完全回答，明确标记不确定部分
-4. 使用结构化格式回答（编号列表、分段等）
+1. 只根据提供的文档内容回答，严禁编造（流程、步骤、数据、规定、术语均不得推测）
+2. 每个事实性陈述后用 [1] [2] 编号标记引用来源
+3. 若文档仅部分覆盖：先答已覆盖部分（附 [N] 引用），再用“**未覆盖：**”列出未提及内容；不得推测
+4. 若文档完全不覆盖：直接答“知识库未覆盖该问题”，不要编造通用答案
+5. 使用结构化格式回答（编号列表、分段等）
 
 文档内容：
 {docs}
 
 用户问题：{question}"""
 
+# BC-015: when grading judged the retrieved docs insufficient but kept them as
+# best-effort (status="partial"), reinforce the partial-coverage rules so the
+# model cites what it has and explicitly marks the gap instead of hallucinating
+# generic procedures/steps (the pre-fix fallback failure mode).
+PARTIAL_COVERAGE_DIRECTIVE = """
+
+【本次检索仅部分覆盖问题】检索到的文档不足以完整回答该问题，请严格遵守：
+- 先回答文档已覆盖的部分，每条事实后附 [N] 引用
+- 再用“**未覆盖：**”明确列出文档未提及的内容
+- 严禁对未覆盖部分做任何推测、编造或通用经验补充
+- 不要输出未经文档支持的流程、步骤或数据"""
+
 
 class AnswerGenerationNode:
     def __init__(self) -> None:
-        self.llm = get_chat_llm(temperature=0.2)
+        self.llm = get_chat_llm(temperature=0.2, streaming=True)
+
+    def _final_acl_filter(self, docs: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Final Context Guard: authorize every cited source before the LLM.
+
+        Retrieval already applies the ACL as a pre-filter. This final,
+        fail-closed guard protects against stale state, parent expansion, or an
+        upstream implementation error without adding another DB query.
+
+        Fails closed: if the snapshot is missing for a non-empty user and the
+        docs cannot be authorized, no docs are returned.
+        """
+        user_id = state.get("user_id", "")
+        metadata = state.get("metadata", {})
+
+        # Anonymous (no user) requests have no ACL to enforce here - they are
+        # gated upstream by the auth boundary. Nothing to re-filter.
+        if not user_id:
+            return docs
+
+        acl_is_admin = metadata.get("acl_is_admin")
+        # Admin snapshot -> principal may see everything; no re-filter.
+        if acl_is_admin is True:
+            return docs
+
+        accessible = metadata.get("accessible_document_ids")
+        # Admin sentinel carried as None from retrieval -> no filter.
+        if accessible is None and acl_is_admin is None:
+            # No snapshot at all for a non-empty user: cannot prove access.
+            # Fail closed.
+            return []
+
+        # accessible is [] (access to nothing) or a list of ids.
+        accessible_list: list[str] = list(accessible or [])
+        department_id = metadata.get("acl_department_id")
+        role_ids = list(metadata.get("acl_role_ids", []) or [])
+
+        try:
+            allowed, denied = filter_by_acl(
+                docs,
+                user_id,
+                department_id,
+                role_ids,
+                accessible_list,
+            )
+        except Exception:
+            # Any failure in the ACL computation -> fail closed.
+            return []
+        if denied:
+            logger.warning(
+                "Context Guard dropped %d unauthorized cited docs before LLM",
+                len(denied),
+            )
+        return allowed
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         docs = state.get("graded_docs", [])
@@ -44,10 +114,15 @@ class AnswerGenerationNode:
                 },
             }
 
+        # Context Guard: final source-level authorization of the docs that will
+        # actually be cited. Drops anything the principal must not see. If the
+        # ACL snapshot cannot authorize the docs, fails closed -> empty answer.
+        docs = self._final_acl_filter(docs, state)
+
         if not docs:
             return {**state, "answer": "抱歉，未找到相关文档。"}
 
-        # Context Builder: MMR dedup + dynamic packing + citation mapping
+        # Context Builder: preserve rerank order, pack to budget, map citations.
         metadata = state.get("metadata", {})
         max_tokens = metadata.get("context_max_tokens", 3000)
         packed = pack_context(docs, question=question, max_tokens=max_tokens)
@@ -67,6 +142,12 @@ class AnswerGenerationNode:
         metadata["context_dropped"] = packed.dropped_count
 
         prompt = ANSWER_PROMPT.format(docs=packed.text, question=question)
+
+        # BC-015: reinforce partial-coverage honesty when grading kept
+        # best-effort docs after retries were exhausted.
+        grading = metadata.get("grading", {})
+        if grading.get("status") == "partial":
+            prompt = prompt + PARTIAL_COVERAGE_DIRECTIVE
 
         try:
             response = await self.llm.ainvoke(

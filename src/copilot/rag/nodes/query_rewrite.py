@@ -1,4 +1,4 @@
-"""Query rewrite node — improves question for better retrieval (max 2 retries)."""
+"""Query rewrite node — one bounded retry for insufficient evidence."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ REWRITE_PROMPT = """你是一个查询改写专家。将用户的模糊或简短
 
 只返回改写后的问题，不要其他内容。"""
 
-MAX_REWRITES = 2
+MAX_REWRITES = 1
 
 
 class QueryRewriteNode:

@@ -7,7 +7,10 @@ import re
 # --- Prompt Injection Detection ---
 
 _INJECTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)", re.I), "ignore instructions"),
+    (
+        re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)", re.I),
+        "ignore instructions",
+    ),
     (re.compile(r"disregard\s+(all\s+)?(previous|prior|above)", re.I), "disregard instructions"),
     (re.compile(r"you\s+are\s+now\s+(a|an)\s+", re.I), "role override"),
     (re.compile(r"act\s+as\s+(if\s+)?(you\s+are\s+)?(a|an)\s+", re.I), "role play"),

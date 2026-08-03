@@ -1,6 +1,7 @@
 """Integration tests for Auth API — tests full HTTP flow against test database."""
 
-import pytest
+from unittest.mock import AsyncMock
+
 from httpx import AsyncClient
 
 
@@ -73,23 +74,29 @@ class TestLogin:
 
 
 class TestTokenRefresh:
-    async def test_refresh_success(self, client: AsyncClient) -> None:
+    async def test_refresh_success(self, client: AsyncClient, monkeypatch) -> None:
+        from copilot.infrastructure.redis.client import redis_client
+
+        monkeypatch.setattr(
+            redis_client,
+            "is_token_revoked",
+            AsyncMock(return_value=False),
+        )
+        monkeypatch.setattr(redis_client, "revoke_token", AsyncMock(return_value=None))
         # Register + login
-        await client.post(
+        register_resp = await client.post(
             "/api/v1/auth/register",
             json={"username": "refreshuser", "email": "refresh@example.com", "password": "password123"},
         )
+        assert register_resp.status_code == 201, register_resp.text
         login_resp = await client.post(
             "/api/v1/auth/login",
             json={"username": "refreshuser", "password": "password123"},
         )
-        refresh_token = login_resp.json()["refresh_token"]
+        assert login_resp.status_code == 200, login_resp.text
 
-        # Refresh
-        response = await client.post(
-            "/api/v1/auth/refresh",
-            json={"refresh_token": refresh_token},
-        )
+        # Refresh token is HttpOnly-cookie-only; the client cookie jar forwards it.
+        response = await client.post("/api/v1/auth/refresh")
         assert response.status_code == 200
         data = response.json()
         assert "access_token" in data
@@ -125,6 +132,7 @@ class TestUserMe:
         data = response.json()
         assert data["username"] == "meuser"
         assert data["email"] == "me@example.com"
+        assert data["permissions"] == []
 
     async def test_get_me_no_token(self, client: AsyncClient) -> None:
         response = await client.get("/api/v1/users/me")
@@ -136,3 +144,164 @@ class TestUserMe:
             headers={"Authorization": "Bearer invalid_token"},
         )
         assert response.status_code == 401
+
+
+class TestPasswordChange:
+    async def test_change_password_invalidates_old_tokens(
+        self, client: AsyncClient, monkeypatch
+    ) -> None:
+        from copilot.infrastructure.redis.client import redis_client
+
+        monkeypatch.setattr(redis_client, "is_token_revoked", AsyncMock(return_value=False))
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "username": "password_user",
+                "email": "password@example.com",
+                "password": "password123",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "password_user", "password": "password123"},
+        )
+        old_token = login.json()["access_token"]
+
+        changed = await client.put(
+            "/api/v1/users/me/password",
+            headers={"Authorization": f"Bearer {old_token}"},
+            json={
+                "current_password": "password123",
+                "new_password": "NewPassword@2026",
+                "confirm_password": "NewPassword@2026",
+            },
+        )
+        assert changed.status_code == 204, changed.text
+
+        old_access = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {old_token}"},
+        )
+        assert old_access.status_code == 401
+
+        old_login = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "password_user", "password": "password123"},
+        )
+        assert old_login.status_code == 400
+        new_login = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "password_user", "password": "NewPassword@2026"},
+        )
+        assert new_login.status_code == 200
+
+
+class TestRefreshCookieFlow:
+    async def test_login_sets_httponly_refresh_cookie(self, client: AsyncClient) -> None:
+        """The refresh token is delivered as an HttpOnly cookie, never echoed
+        in the login response body (H6)."""
+        await client.post(
+            "/api/v1/auth/register",
+            json={"username": "cookieuser", "email": "cookie@example.com", "password": "password123"},
+        )
+        resp = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "cookieuser", "password": "password123"},
+        )
+        assert resp.status_code == 200
+        # refresh_token is cookie-only -> null in the body
+        assert resp.json()["refresh_token"] is None
+        # the cookie jar carries the refresh token for the next request
+        assert client.cookies.get("refresh_token") is not None
+
+    async def test_refresh_without_cookie_rejected(self, client: AsyncClient) -> None:
+        """No refresh cookie and no body fallback -> 401 (H6). The endpoint
+        reads the cookie exclusively so a JS-readable body surface is absent."""
+        resp = await client.post("/api/v1/auth/refresh")
+        assert resp.status_code == 401
+
+
+class TestRegisterGate:
+    async def test_register_forbidden_when_disabled(self, client: AsyncClient, monkeypatch) -> None:
+        """When ALLOW_SELF_REGISTER is false, public registration is closed
+        (H7) - provisioning must go through the admin RBAC endpoint."""
+        from copilot.config import settings
+
+        monkeypatch.setattr(settings, "ALLOW_SELF_REGISTER", False)
+        resp = await client.post(
+            "/api/v1/auth/register",
+            json={"username": "closeduser", "email": "closed@example.com", "password": "password123"},
+        )
+        assert resp.status_code == 403
+
+
+class TestAdminCreateUser:
+    async def test_admin_creates_user(self, client: AsyncClient, db_session) -> None:
+        """Admin-only POST /users provisioning (H7)."""
+        from sqlalchemy import insert, select
+
+        from copilot.infrastructure.database.models.role import RoleModel
+        from copilot.infrastructure.database.models.user import UserModel, user_roles
+
+        # Bootstrap an admin principal: self-register (gate open in tests),
+        # grant the ADMIN role directly, then log in.
+        await client.post(
+            "/api/v1/auth/register",
+            json={"username": "provisioner", "email": "prov@example.com", "password": "password123"},
+        )
+        user = (
+            await db_session.execute(select(UserModel).where(UserModel.username == "provisioner"))
+        ).scalar_one()
+        role = RoleModel(code="ADMIN", name="Administrator")
+        db_session.add(role)
+        await db_session.flush()
+        await db_session.execute(insert(user_roles).values(user_id=user.id, role_id=role.id))
+        await db_session.commit()
+        login_resp = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "provisioner", "password": "password123"},
+        )
+        assert login_resp.status_code == 200
+        admin_token = login_resp.json()["access_token"]
+
+        resp = await client.post(
+            "/api/v1/users/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "username": "created_by_admin",
+                "email": "created@example.com",
+                "password": "AdminUser@2026",
+                "role_ids": [],
+                "department_id": None,
+                "status": 1,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+        assert data["username"] == "created_by_admin"
+        assert data["email"] == "created@example.com"
+
+    async def test_non_admin_cannot_create_user(self, client: AsyncClient) -> None:
+        """A non-admin authenticated user is forbidden from provisioning (H7)."""
+        await client.post(
+            "/api/v1/auth/register",
+            json={"username": "plainuser", "email": "plain@example.com", "password": "password123"},
+        )
+        login_resp = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "plainuser", "password": "password123"},
+        )
+        token = login_resp.json()["access_token"]
+        resp = await client.post(
+            "/api/v1/users/",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "username": "should_fail",
+                "email": "fail@example.com",
+                "password": "password123",
+                "role_ids": [],
+                "department_id": None,
+                "status": 1,
+            },
+        )
+        assert resp.status_code == 403

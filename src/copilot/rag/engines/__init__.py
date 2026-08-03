@@ -20,6 +20,12 @@ def get_rag_engine() -> RAGEngine:
 
     provider = (settings.RAG_ENGINE or "langgraph").lower()
 
+    if provider == "multi_agent":
+        from copilot.multi_agent.engine import MultiAgentEngine
+
+        _engine = MultiAgentEngine()
+        return _engine
+
     if provider == "llamaindex":
         from copilot.rag.engines.llamaindex_engine import LlamaIndexRAGEngine
 

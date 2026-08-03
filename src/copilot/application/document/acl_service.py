@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from copilot.config import settings
 from copilot.infrastructure.repositories.auth import AuthRepository
 from copilot.infrastructure.repositories.document import DocumentRepository
 
@@ -40,6 +41,7 @@ class ACLService:
                 department_id=department_id,
                 role_ids=role_ids,
                 include_public=True,
+                tenant_id=settings.DEFAULT_TENANT_ID,
             )
         return ACLFilter(
             user_id=user_id,

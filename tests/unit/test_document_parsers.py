@@ -6,7 +6,7 @@ from copilot.application.document.parsers import UnsupportedDocumentTypeError, e
 
 
 async def test_extract_text_utf8() -> None:
-    assert await extract_text("你好".encode("utf-8"), "txt") == "你好"
+    assert await extract_text("你好".encode(), "txt") == "你好"
 
 
 async def test_extract_text_markdown() -> None:

@@ -1,19 +1,20 @@
 services:
-  postgres:
-    image: postgres:16-alpine
+  mysql:
+    image: mysql:8.4
     environment:
-      POSTGRES_USER: copilot
-      POSTGRES_PASSWORD: copilot
-      POSTGRES_DB: copilot
+      MYSQL_DATABASE: copilot
+      MYSQL_USER: copilot
+      MYSQL_PASSWORD: copilot
+      MYSQL_ROOT_PASSWORD: copilot-root
     ports:
-      - "5432:5432"
+      - "3306:3306"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U copilot"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u copilot -pcopilot --silent"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
 
   redis:
     image: redis:7-alpine
@@ -56,22 +57,6 @@ services:
       timeout: 5s
       retries: 5
 
-  elasticsearch:
-    image: elasticsearch:8.15.0
-    environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
-    ports:
-      - "9200:9200"
-    volumes:
-      - es_data:/usr/share/elasticsearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
-      interval: 10s
-      timeout: 10s
-      retries: 10
-
   milvus:
     image: milvusdb/milvus:v2.4-latest
     environment:
@@ -96,15 +81,14 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://copilot:copilot@postgres:5432/copilot
+      DATABASE_URL: mysql+asyncmy://copilot:copilot@mysql:3306/copilot?charset=utf8mb4
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://copilot:copilot@rabbitmq:5672/
       MINIO_ENDPOINT: minio:9000
-      ELASTICSEARCH_URL: http://elasticsearch:9200
       MILVUS_HOST: milvus
       MILVUS_PORT: 19530
     depends_on:
-      postgres:
+      mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -112,14 +96,57 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-      elasticsearch:
+      milvus:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Document pipeline consumer worker (parse -> embed -> index). A separate
+  # process so the web app is NOT the sole owner of background jobs. See
+  # src/copilot/workers/consumer_worker.py.
+  consumer-worker:
+    build: .
+    command: ["python", "-m", "copilot.workers.consumer_worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+asyncmy://copilot:copilot@mysql:3306/copilot?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://copilot:copilot@rabbitmq:5672/
+      MINIO_ENDPOINT: minio:9000
+      MILVUS_HOST: milvus
+      MILVUS_PORT: 19530
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
         condition: service_healthy
       milvus:
         condition: service_healthy
     restart: unless-stopped
 
+  # Transactional-outbox dispatcher worker: polls PENDING outbox rows and
+  # publishes their envelopes to RabbitMQ with publisher confirms + bounded
+  # backoff + DLQ-on-terminal. See src/copilot/workers/dispatcher_worker.py.
+  dispatcher-worker:
+    build: .
+    command: ["python", "-m", "copilot.workers.dispatcher_worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+asyncmy://copilot:copilot@mysql:3306/copilot?charset=utf8mb4
+      RABBITMQ_URL: amqp://copilot:copilot@rabbitmq:5672/
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
-  postgres_data:
+  mysql_data:
   minio_data:
-  es_data:
   milvus_data:

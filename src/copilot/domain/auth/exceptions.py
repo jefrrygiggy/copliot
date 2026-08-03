@@ -20,3 +20,15 @@ class InvalidTokenError(AuthError):
 
 class PermissionDeniedError(AuthError):
     """User lacks required permission."""
+
+
+class AccessControlError(AuthError):
+    """Requested RBAC assignment is invalid or unsafe."""
+
+
+class AccessResourceNotFoundError(AuthError):
+    """A user, role, permission, or department does not exist."""
+
+
+class PasswordChangeError(AuthError):
+    """The requested password change is invalid or violates policy."""

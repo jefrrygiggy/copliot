@@ -1,85 +1,238 @@
-"""Embedding consumer — receives chunks, generates BGE embeddings, publishes index message."""
+"""Embedding consumer - idempotent, version-guarded, transactional.
+
+Phase-3 hardening mirrors the parse consumer's contract:
+
+* **Versioned envelope**: reads the canonical event envelope (``DocumentEvent``)
+  carrying ``event_id`` (dedup), ``document_version`` (stale guard),
+  ``correlation_id`` (threaded), and ``payload.chunk_ids``.
+* **Dedup**: ``record_processed_event`` in the SAME transaction as the status
+  write; a duplicate redelivery acks as a no-op.
+* **Stale-version guard**: rejects an older ``document_version`` without
+  mutation.
+* **Idempotent work**: re-running embed over the same ``chunk_ids`` rewrites
+  the same cached embeddings in Redis. No duplicate vectors arise because the
+  index consumer delete-then-inserts (its own idempotency), and embed writes
+  to the cache keyed by ``chunk_hash`` (a pure function of chunk text).
+* **Transactional next stage**: appends a NEW outbox event for
+  ``document.index`` inside the same transaction - NEVER publishes directly.
+* **Normalized status**: the document stays PROCESSING through embed (the
+  index consumer transitions PROCESSING -> INDEXING). No EMBEDDING/EMBEDDED
+  literal is written, so the CHECK constraint (t3) needs no widening.
+"""
 
 from __future__ import annotations
 
-import json
+import contextlib
 import logging
-
-import aio_pika
+from typing import TYPE_CHECKING, Any
 
 from copilot.config import settings
 from copilot.infrastructure.database.connection import async_session_factory
-from copilot.infrastructure.repositories.document import DocumentRepository
+from copilot.infrastructure.rabbitmq.consumers.parse import _mark_failed
+from copilot.infrastructure.rabbitmq.worker_runtime import (
+    ConsumerRunner,
+    OutboxRepositoryPort,
+    build_next_event,
+    build_outbox_repo,
+    parse_envelope,
+)
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
 
 logger = logging.getLogger(__name__)
 
 
 class EmbeddingConsumer:
+    """Idempotent embedding consumer.
+
+    :meth:`_generate_embeddings` is a plain async method taking the decoded
+    envelope dict so ``t6`` can drive it with a fake session factory + fake
+    outbox repo + fake embedder.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[Any] | None = None,
+        outbox_repo_factory: Any = None,
+        document_repo_factory: Any = None,
+        embedder: Any = None,
+        cache: Any = None,
+        connection_factory: Any = None,
+        runner: ConsumerRunner | None = None,
+        failure_marker: Any = None,
+    ) -> None:
+        self._session_factory = session_factory or async_session_factory
+        self._outbox_repo_factory = outbox_repo_factory or build_outbox_repo
+        self._document_repo_factory = document_repo_factory or _document_repo
+        # Injectable embedder (aembed_documents) and cache (redis_client) so
+        # tests never hit a real BGE model server or Redis.
+        self._embedder = embedder
+        self._cache = cache
+        self._connection_factory = connection_factory
+        self._runner = runner
+        self._failure_marker = failure_marker or (
+            lambda document_id: _mark_failed(self._session_factory, document_id)
+        )
+
+    def _get_cache(self) -> Any:
+        if self._cache is not None:
+            return self._cache
+        try:
+            from copilot.infrastructure.redis.client import redis_client
+
+            return redis_client
+        except Exception:  # noqa: BLE001 - cache is best-effort, never fatal
+            return None
+
+    def _get_embedder(self) -> Any:
+        if self._embedder is not None:
+            return self._embedder
+        from copilot.infrastructure.langchain.embeddings import aembed_documents
+
+        return aembed_documents
+
     async def start(self) -> None:
-        connection = await aio_pika.connect_robust(settings.RABBITMQ_URL)
-        channel = await connection.channel()
-        queue = await channel.declare_queue("document.embed", durable=True)
+        runner = self._runner or ConsumerRunner(
+            queue_name="document.embed",
+            handler=self._on_message,
+            connection_factory=self._connection_factory,
+            prefetch_count=int(getattr(settings, "RABBITMQ_PREFETCH_COUNT", 1)),
+        )
+        self._runner = runner
+        await runner.run()
 
-        async with queue.iterator() as queue_iter:
-            async for message in queue_iter:
-                async with message.process():
-                    data = json.loads(message.body)
-                    await self._generate_embeddings(data)
+    def request_stop(self) -> None:
+        if self._runner is not None:
+            self._runner.request_stop()
 
-    async def _generate_embeddings(self, data: dict) -> None:
-        document_id = data["document_id"]
-        chunk_ids = data.get("chunk_ids") or []
-        logger.info("Generating embeddings for document %s", document_id)
+    async def _on_message(self, envelope: dict[str, Any]) -> None:
+        await self._generate_embeddings(envelope)
 
-        async with async_session_factory() as session:
-            repo = DocumentRepository(session)
+    async def _generate_embeddings(self, envelope: dict[str, Any]) -> None:
+        event = parse_envelope(envelope)
+        document_id = event["document_id"]
+        event_id = event["event_id"]
+        event_version = event["document_version"]
+        correlation_id = event.get("correlation_id")
+        payload = event.get("payload") or {}
+        chunk_ids: list[str] = list(payload.get("chunk_ids") or [])
+        logger.info(
+            "embed event_id=%s document_id=%s version=%s chunks=%d corr=%s",
+            event_id,
+            document_id,
+            event_version,
+            len(chunk_ids),
+            correlation_id,
+        )
+
+        async with self._session_factory() as session:
+            repo = self._document_repo_factory(session)
+            outbox: OutboxRepositoryPort = self._outbox_repo_factory(session)
             try:
-                await repo.update_status(document_id, "EMBEDDING")
+                # 1) Dedup in the SAME transaction.
+                newly_recorded = await outbox.record_processed_event(
+                    event_id, document_id, "document.embed"
+                )
+                if not newly_recorded:
+                    logger.info(
+                        "embed event_id=%s already processed; ack no-op",
+                        event_id,
+                    )
+                    await session.commit()
+                    return
+
+                # 2) Stale-version guard.
+                if await outbox.is_stale_event(document_id, event_version):
+                    logger.warning(
+                        "stale event event_id=%s document_id=%s event_version=%s; "
+                        "ack without mutation",
+                        event_id,
+                        document_id,
+                        event_version,
+                    )
+                    await session.commit()
+                    return
+
+                # 3) Idempotent embed work. Re-running over the same chunk_ids
+                # rewrites the same cached embeddings keyed by chunk_hash.
                 chunks = (
                     await repo.get_chunks_by_ids(chunk_ids)
                     if chunk_ids
                     else await repo.get_chunks(document_id)
                 )
+                await self._embed_chunks(chunks)
 
-                cached_embeddings: dict[str, list[float]] = {}
-                missing_chunks = []
-                try:
-                    from copilot.infrastructure.redis.client import redis_client
+                # 4) Status stays PROCESSING (no EMBEDDING/EMBEDDED literal).
+                # The index consumer transitions PROCESSING -> INDEXING.
 
-                    for chunk in chunks:
-                        cached = await redis_client.get_embedding(chunk.chunk_hash)
-                        if cached is None:
-                            missing_chunks.append(chunk)
-                        else:
-                            cached_embeddings[str(chunk.id)] = cached
-                except Exception:
-                    missing_chunks = list(chunks)
+                # 5) Transactional next stage: append outbox event for
+                # document.index in the SAME transaction.
+                index_event = build_next_event(
+                    document_id=document_id,
+                    document_version=event_version,
+                    event_type="document.index",
+                    correlation_id=correlation_id,
+                    payload={"chunk_ids": [str(c.id) for c in chunks]},
+                )
+                await outbox.append(index_event)
 
-                if missing_chunks:
-                    from copilot.infrastructure.langchain.embeddings import aembed_documents
-
-                    embeddings = await aembed_documents([chunk.chunk_text for chunk in missing_chunks])
-                    for chunk, embedding in zip(missing_chunks, embeddings, strict=False):
-                        cached_embeddings[str(chunk.id)] = embedding
-                        try:
-                            from copilot.infrastructure.redis.client import redis_client
-
-                            await redis_client.set_embedding(chunk.chunk_hash, embedding)
-                        except Exception:
-                            pass
-
-                await repo.update_status(document_id, "EMBEDDED")
                 await session.commit()
-
-                from copilot.infrastructure.rabbitmq.publisher import rabbitmq_publisher
-
-                await rabbitmq_publisher.publish(
-                    "document.index",
-                    {"document_id": document_id, "chunk_ids": [str(chunk.id) for chunk in chunks]},
+                logger.info(
+                    "embed complete event_id=%s document_id=%s chunks=%d",
+                    event_id,
+                    document_id,
+                    len(chunks),
                 )
             except Exception:
-                logger.exception("Failed to generate embeddings for document %s", document_id)
+                logger.exception(
+                    "embed failed event_id=%s document_id=%s", event_id, document_id
+                )
                 await session.rollback()
-                await repo.update_status(document_id, "FAILED")
-                await session.commit()
+                await self._failure_marker(document_id)
                 raise
+
+    async def _embed_chunks(self, chunks: list[Any]) -> dict[str, list[float]]:
+        """Load cached embeddings, computing + caching any that are missing.
+
+        Cache (Redis) and embedder are best-effort: a cache miss recomputes via
+        the BGE embedder; a cache failure degrades to computing all. Mirrors
+        the legacy behavior but is injectable for tests.
+        """
+        cached_embeddings: dict[str, list[float]] = {}
+        missing: list[Any] = []
+        cache = self._get_cache()
+        if cache is not None:
+            for chunk in chunks:
+                try:
+                    cached = await cache.get_embedding(chunk.chunk_hash)
+                except Exception:  # noqa: BLE001 - cache best-effort
+                    missing.append(chunk)
+                    continue
+                if cached is None:
+                    missing.append(chunk)
+                else:
+                    cached_embeddings[str(chunk.id)] = cached
+        else:
+            missing = list(chunks)
+
+        if missing:
+            embedder = self._get_embedder()
+            embeddings = await embedder([chunk.chunk_text for chunk in missing])
+            for chunk, embedding in zip(missing, embeddings, strict=False):
+                cached_embeddings[str(chunk.id)] = embedding
+                if cache is not None:
+                    with contextlib.suppress(Exception):
+                        await cache.set_embedding(chunk.chunk_hash, embedding)
+
+        return cached_embeddings
+
+
+def _document_repo(session: Any) -> Any:
+    from copilot.infrastructure.repositories.document import DocumentRepository
+
+    return DocumentRepository(session)
+
+
+__all__ = ["EmbeddingConsumer"]

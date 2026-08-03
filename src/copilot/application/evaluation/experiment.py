@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from typing import Any
 
-from copilot.infrastructure.elasticsearch.client import es_client
 from copilot.infrastructure.langchain.embeddings import aembed_query
 from copilot.infrastructure.langchain.reranker import rerank_documents
 from copilot.infrastructure.milvus.client import milvus_client
@@ -27,19 +27,28 @@ async def run_experiment(
     text_results: list[dict] = []
 
     if query_vector:
-        try:
+        with contextlib.suppress(Exception):
             vector_results = await milvus_client.search(
                 query_vector=query_vector, top_k=top_k,
                 user_id=user_id, document_ids=accessible_doc_ids,
             )
-        except Exception:
-            pass
 
+    # BM25 leg: in-process, DB-sourced corpus (ACL pre-filter via SQL IN).
+    # Replaces the former Elasticsearch leg.
     try:
-        text_results = await es_client.search(
-            query=question, top_k=top_k,
-            user_id=user_id, document_ids=accessible_doc_ids,
-        )
+        from copilot.infrastructure.llamaindex.bm25 import bm25_aretrieve
+
+        bm25_nodes = await bm25_aretrieve(question, top_k, accessible_doc_ids)
+        text_results = [
+            {
+                "id": n.node.id_,
+                "content": n.node.get_content(),
+                "score": float(n.score or 0.0),
+                "source": n.node.ref_doc_id or "",
+                "document_id": n.node.ref_doc_id or "",
+            }
+            for n in bm25_nodes
+        ]
     except Exception:
         pass
 
@@ -84,12 +93,21 @@ async def run_experiment(
             for d in docs[:5]
         ]
 
+    def _strategy(name: str, latency: float, docs: list[dict]) -> dict:
+        return {
+            "name": name,
+            "latency_ms": latency,
+            "hit_count": len(docs),
+            "top_score": round(docs[0]["score"], 4) if docs else 0.0,
+            "docs": _summarize(docs),
+        }
+
     return {
         "question": question,
         "strategies": [
-            {"name": "pure_vector", "latency_ms": pv_latency, "hit_count": len(pv_docs), "top_score": round(pv_docs[0]["score"], 4) if pv_docs else 0.0, "docs": _summarize(pv_docs)},
-            {"name": "bm25_only", "latency_ms": bm_latency, "hit_count": len(bm_docs), "top_score": round(bm_docs[0]["score"], 4) if bm_docs else 0.0, "docs": _summarize(bm_docs)},
-            {"name": "hybrid", "latency_ms": hy_latency, "hit_count": len(hy_docs), "top_score": round(hy_docs[0]["score"], 4) if hy_docs else 0.0, "docs": _summarize(hy_docs)},
-            {"name": "hybrid_rerank", "latency_ms": hr_latency, "hit_count": len(hr_docs), "top_score": round(hr_docs[0]["score"], 4) if hr_docs else 0.0, "docs": _summarize(hr_docs)},
+            _strategy("pure_vector", pv_latency, pv_docs),
+            _strategy("bm25_only", bm_latency, bm_docs),
+            _strategy("hybrid", hy_latency, hy_docs),
+            _strategy("hybrid_rerank", hr_latency, hr_docs),
         ],
     }

@@ -1,5 +1,6 @@
 """Milvus client with lazy initialization."""
 
+from contextlib import suppress
 from typing import Any
 
 from copilot.config import settings
@@ -111,13 +112,11 @@ class MilvusClientWrapper:
             pass
 
     async def delete_by_document(self, document_id: str) -> None:
-        try:
+        with suppress(Exception):
             self.client.delete(
                 collection_name=self.collection_name,
                 filter=f'document_id == "{document_id}"',
             )
-        except Exception:
-            pass
 
 
 milvus_client = MilvusClientWrapper()

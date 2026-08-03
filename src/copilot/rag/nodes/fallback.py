@@ -4,25 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
-from copilot.infrastructure.langchain.llm import get_chat_llm
-from copilot.rag.failure_handlers import safe_generate
-
-FALLBACK_PROMPT = "你是企业知识助手。抱歉，知识库中未找到相关内容。请根据你的常识尝试回答，并明确说明这不是基于知识库的回答。"
+FALLBACK_ANSWER = (
+    "知识库当前未覆盖这个问题，我不能基于常识推测或编造答案。"
+    "请补充相关权威文档，或提供更具体的公司制度、政策或流程范围后重试。"
+)
 
 
 class FallbackNode:
     def __init__(self) -> None:
-        self.llm = get_chat_llm(temperature=0.3)
+        pass
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
-        messages = [
-            SystemMessage(content=FALLBACK_PROMPT),
-            HumanMessage(content=state.get("question", "")),
-        ]
-        answer = await safe_generate(messages, max_retries=1)
-
         # Record Knowledge Gap
         metadata = state.get("metadata", {})
         metadata["knowledge_gap"] = {
@@ -32,7 +24,7 @@ class FallbackNode:
 
         return {
             **state,
-            "answer": answer,
+            "answer": FALLBACK_ANSWER,
             "faithfulness_score": 0.0,
             "metadata": metadata,
         }

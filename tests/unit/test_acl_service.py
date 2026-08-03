@@ -130,7 +130,10 @@ class TestACLService:
         assert result.department_id is None
         assert result.role_ids == []
         mock_document_repo.get_accessible_doc_ids.assert_called_once_with(
-            department_id=None, role_ids=[], include_public=True
+            department_id=None,
+            role_ids=[],
+            include_public=True,
+            tenant_id="default",
         )
 
 

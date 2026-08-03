@@ -21,17 +21,31 @@ class EvaluationService:
         self.judge = LLMJudge()
 
     async def add_dataset(
-        self, question: str, ground_truth: str, expected_documents: list[dict]
+        self,
+        question: str,
+        ground_truth: str,
+        expected_documents: list[dict],
+        *,
+        tenant_id: str | None = None,
+        category: str = "general",
     ) -> EvaluationDatasetModel:
         dataset = EvaluationDatasetModel(
             id=str(uuid4()),
             question=question,
             ground_truth=ground_truth,
             expected_documents=expected_documents,
+            tenant_id=tenant_id,
+            category=category,
         )
         return await self.repo.create_dataset(dataset)
 
-    async def run_evaluation(self, user_id: str) -> list[EvaluationRecordModel]:
+    async def run_evaluation(
+        self,
+        user_id: str,
+        *,
+        tenant_id: str | None = None,
+        acl_fingerprint: str = "default",
+    ) -> list[EvaluationRecordModel]:
         """Run evaluation against all datasets using the selected RAG engine.
 
         Uses LLM-as-judge for faithfulness, answer_relevancy, completeness,
@@ -41,12 +55,86 @@ class EvaluationService:
         from copilot.rag.engines import get_rag_engine
 
         engine = get_rag_engine()
-        datasets = await self.repo.list_datasets(limit=100)
+        datasets = await self.repo.list_datasets(limit=100, tenant_id=tenant_id)
+        return await self._run_datasets(
+            engine,
+            datasets,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            acl_fingerprint=acl_fingerprint,
+        )
+
+    async def run_category(
+        self,
+        *,
+        category: str,
+        user_id: str,
+        tenant_id: str | None,
+        acl_fingerprint: str,
+        knowledge_gap_id: str,
+    ) -> list[EvaluationRecordModel]:
+        """Run only one tenant/category slice for gap remediation verification."""
+
+        from copilot.rag.engines import get_rag_engine
+
+        datasets = await self.repo.list_datasets(
+            limit=100, tenant_id=tenant_id, category=category
+        )
+        return await self._run_datasets(
+            get_rag_engine(),
+            datasets,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            acl_fingerprint=acl_fingerprint,
+            knowledge_gap_id=knowledge_gap_id,
+        )
+
+    async def run_dataset(
+        self,
+        dataset: EvaluationDatasetModel,
+        *,
+        user_id: str,
+        tenant_id: str | None,
+        acl_fingerprint: str,
+        knowledge_gap_id: str,
+        run_phase: str,
+    ) -> list[EvaluationRecordModel]:
+        """Run one knowledge-gap regression case with an explicit phase."""
+
+        from copilot.rag.engines import get_rag_engine
+
+        return await self._run_datasets(
+            get_rag_engine(),
+            [dataset],
+            user_id=user_id,
+            tenant_id=tenant_id,
+            acl_fingerprint=acl_fingerprint,
+            knowledge_gap_id=knowledge_gap_id,
+            run_phase=run_phase,
+        )
+
+    async def _run_datasets(
+        self,
+        engine: object,
+        datasets: list[EvaluationDatasetModel],
+        *,
+        user_id: str,
+        tenant_id: str | None,
+        acl_fingerprint: str,
+        knowledge_gap_id: str | None = None,
+        run_phase: str = "GENERAL",
+    ) -> list[EvaluationRecordModel]:
         records: list[EvaluationRecordModel] = []
 
         for ds in datasets:
             # Step 1: Run the RAG engine
-            answer, sources, rag_faithfulness = await self._run_rag(engine, ds.question, user_id)
+            answer, sources, rag_faithfulness = await self._run_rag(
+                engine,
+                ds.question,
+                user_id,
+                tenant_id=tenant_id,
+                acl_fingerprint=acl_fingerprint,
+            )
 
             # Step 2: Compute deterministic retrieval metrics
             recall = self._calc_recall(sources, ds.expected_documents or [])
@@ -72,13 +160,21 @@ class EvaluationService:
                 completeness=judge_scores["completeness"],
                 judge_reasoning=judge_reasoning,
                 llm_judge_scores=llm_scores_raw,
+                knowledge_gap_id=knowledge_gap_id,
+                run_phase=run_phase,
             )
             records.append(await self.repo.create_record(record))
 
         return records
 
     async def _run_rag(
-        self, engine: object, question: str, user_id: str
+        self,
+        engine: object,
+        question: str,
+        user_id: str,
+        *,
+        tenant_id: str | None = None,
+        acl_fingerprint: str = "default",
     ) -> tuple[str, list[dict], float]:
         """Run the RAG engine and return (answer, sources, faithfulness)."""
         try:
@@ -86,6 +182,8 @@ class EvaluationService:
                 question=question,
                 user_id=user_id,
                 session_id=str(uuid4()),
+                tenant_id=tenant_id or "default",
+                acl_fingerprint=acl_fingerprint,
             )
             return (
                 rag_result.answer,

@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
+from copilot.rag.answer_verification import verify_answer
 
 FAITHFULNESS_PROMPT = """评估回答是否忠于提供的文档内容。
 
@@ -34,6 +35,35 @@ class FaithfulnessCheckNode:
         if not docs or not answer:
             return {**state, "faithfulness_score": 0.0}
 
+        metadata = state.get("metadata", {})
+        verification_level = str(metadata.get("verification_level", "basic"))
+        if verification_level != "full":
+            verification = metadata.get("verification") or {}
+            grounded_ratio = verification.get("grounded_ratio")
+            if grounded_ratio is None:
+                checked = verify_answer(
+                    answer,
+                    docs,
+                    metadata.get("citations", []),
+                )
+                grounded_ratio = checked.grounded_ratio
+            score = max(0.0, min(1.0, float(grounded_ratio)))
+            metadata["faithfulness"] = {
+                "method": "deterministic_grounding",
+                "score": round(score, 3),
+            }
+            if score < FAITHFULNESS_THRESHOLD:
+                metadata["knowledge_gap"] = {
+                    "question": state.get("question", ""),
+                    "gap_type": "hallucination",
+                    "faithfulness_score": score,
+                }
+            return {
+                **state,
+                "faithfulness_score": score,
+                "metadata": metadata,
+            }
+
         docs_text = "\n---\n".join([d.get("content", "")[:1000] for d in docs])
 
         try:
@@ -50,7 +80,6 @@ class FaithfulnessCheckNode:
             score = 0.5
 
         # Below threshold: record Knowledge Gap
-        metadata = state.get("metadata", {})
         if score < FAITHFULNESS_THRESHOLD:
             metadata["knowledge_gap"] = {
                 "question": state.get("question", ""),

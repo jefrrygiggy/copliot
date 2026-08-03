@@ -21,8 +21,8 @@
 
 3. **配置环境变量**
    ```bash
-   cp .env.example .env
-   # 编辑 .env，至少填入 OPENAI_API_KEY
+   Copy-Item .env.example .env
+   # 编辑 .env，选择一个 LLM provider，并填写对应模型与 embedding/rerank key
    notepad .env          # Windows
    ```
 
@@ -82,23 +82,39 @@ npm run dev
 | 地址 | 应该看到 |
 |------|---------|
 | <http://localhost:8000/health> | `{"status":"ok"}` |
+| <http://localhost:8000/health/ready> | HTTP 200 且所有依赖为 `ok` |
 | <http://localhost:8000/docs>    | Swagger UI |
 | <http://localhost:5173>         | Copilot 登录页 |
-| <http://localhost:9001>         | MinIO 控制台 (minioadmin / minioadmin) |
-| <http://localhost:15672>        | RabbitMQ 控制台 (copilot / copilot) |
-| <http://localhost:5601>         | Kibana |
+| <http://localhost:29001>        | MinIO 控制台 (minioadmin / minioadmin) |
+| <http://localhost:25673>        | RabbitMQ 控制台 (copilot / copilot) |
 
-### 创建第一个用户
+### 准备演示数据
 
-打开 <http://localhost:5173> → 点击 "Sign Up"（或调用 API）：
+```bash
+uv run python scripts/seed_demo.py --prune-legacy-demo
+uv run python scripts/demo_smoke.py
+uv run python scripts/demo_smoke.py --rag  # 可选：真实模型链路
+```
+
+4 个演示账号、14 篇知识文档和逐分钟讲解见
+[docs/DEMO_KNOWLEDGE_BASE.md](./docs/DEMO_KNOWLEDGE_BASE.md)。
+
+### 登录演示账户
+
+执行上面的 `seed_demo.py` 后，打开 <http://localhost:5173>，使用：
+
+- 用户名：`admin_demo`
+- 密码：`Demo@2026!`
+
+如未导入演示数据，也可通过 API 创建普通用户：
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/auth/register \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","email":"admin@example.com","password":"admin123"}'
+  -d '{"username":"alice","email":"alice@example.com","password":"P@ssw0rd!"}'
 ```
 
-然后用 `admin / admin123` 登录。
+注册成功后可使用新账号登录；管理员权限需要通过 RBAC 数据配置。
 
 ### 停止一切
 
@@ -167,8 +183,8 @@ npm run dev
 | <http://localhost:8000/health> | `{"status":"ok"}` |
 | <http://localhost:8000/docs>   | Swagger UI |
 | <http://localhost:5173>        | Copilot login |
-| <http://localhost:9001>        | MinIO console |
-| <http://localhost:15672>       | RabbitMQ console |
+| <http://localhost:29001>       | MinIO console |
+| <http://localhost:25673>       | RabbitMQ console |
 
 ### Stop
 
@@ -186,11 +202,10 @@ Ctrl+C to stop backend and frontend.
 | 现象 | 解决 |
 |------|------|
 | 端口被占用 | `netstat -ano | findstr :5432` 找占用进程，结束它 |
-| ES 启动慢 | 首次启动需要 30-60s 加载 + 健康检查 |
 | Milvus 连接失败 | 确认 etcd 和 minio-milvus 都 healthy |
 | 前端 401 | 后端没启动，或 JWT 过期，重新登录 |
-| `OPENAI_API_KEY` 错误 | 检查 `.env` 文件并重启后端 |
-| 中文检索不工作 | 构建并启用 ES IK 镜像：`make build-es-ik` |
+| 模型 API key 错误 | 检查 `.env` 中所选 provider 的 key 并重启后端 |
+| 中文词法检索异常 | 检查 MySQL chunks、`jieba` 与 `rank_bm25` 依赖；项目不需要 ES |
 | Docker 内存不足 | Docker Desktop → Settings → Resources → Memory ≥ 6 GB |
 
 ## 端口汇总
@@ -199,14 +214,12 @@ Ctrl+C to stop backend and frontend.
 |------|------|
 | 5173 | 前端 (Vite dev) |
 | 8000 | 后端 (FastAPI) |
-| 5432 | PostgreSQL |
-| 6379 | Redis |
-| 5672 | RabbitMQ AMQP |
-| 15672 | RabbitMQ UI |
-| 9000 | MinIO S3 |
-| 9001 | MinIO Console |
-| 9200 | Elasticsearch |
-| 5601 | Kibana |
-| 19530 | Milvus gRPC |
-| 9091 | Milvus HTTP |
-| 2379 | etcd |
+| 23306 | MySQL |
+| 26379 | Redis |
+| 25672 | RabbitMQ AMQP |
+| 25673 | RabbitMQ UI |
+| 29000 | MinIO S3 |
+| 29001 | MinIO Console |
+| 29530 | Milvus gRPC |
+| 29091 | Milvus HTTP |
+| 22379 | etcd |

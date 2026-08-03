@@ -1,16 +1,17 @@
 """Unit tests for LLMJudge."""
 
-import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from copilot.application.evaluation.llm_judge import (
+    JUDGE_PROMPT_VERSION,
     JudgeResult,
     LLMJudge,
     _build_context,
     _clamp,
     _extract_json,
+    judge_metadata,
 )
 
 
@@ -299,3 +300,61 @@ class TestJudgeResult:
         result = JudgeResult(score=0.5, reasoning="Test")
         result.score = 0.8
         assert result.score == 0.8
+
+
+class TestJudgeMetadata:
+    """Judge provenance - a judge score is only reproducible if the judging
+    model is known. P1-3: persist provider/model/base_url/temperature/prompt_version.
+    """
+
+    def test_metadata_has_required_keys(self):
+        meta = judge_metadata()
+        for key in ("provider", "model", "base_url_host", "temperature", "prompt_version"):
+            assert key in meta, f"missing provenance key: {key}"
+
+    def test_metadata_provider_matches_settings(self):
+        from copilot.config import settings
+
+        expected = (settings.LLM_PROVIDER or "anthropic").lower()
+        assert judge_metadata()["provider"] == expected
+
+    def test_metadata_temperature_is_zero_for_determinism(self):
+        # The judge must run at temperature=0 so scores are reproducible; a
+        # non-zero judge temperature would make the eval non-deterministic.
+        assert judge_metadata()["temperature"] == 0.0
+
+    def test_metadata_prompt_version_is_string_constant(self):
+        assert judge_metadata()["prompt_version"] == JUDGE_PROMPT_VERSION
+        assert isinstance(JUDGE_PROMPT_VERSION, str)
+        # v1 is the initial version; any prompt template change must bump it.
+        assert JUDGE_PROMPT_VERSION  # non-empty
+
+    def test_metadata_base_url_host_is_netloc_only(self):
+        # base_url_host must be the host (api.x.com), never the full URL with
+        # path - the path can carry no secrets here, but recording only the
+        # netloc keeps provenance minimal and avoids logging endpoint paths.
+        from urllib.parse import urlparse
+
+        from copilot.config import settings
+
+        host = judge_metadata()["base_url_host"]
+        meta = judge_metadata()
+        base_url = settings.ANTHROPIC_BASE_URL if meta["provider"] == "anthropic" else settings.OPENAI_BASE_URL
+        if base_url:
+            assert host == urlparse(base_url).netloc
+        else:
+            assert host is None
+
+    def test_metadata_anthropic_model_selected(self):
+        from copilot.config import settings
+
+        with patch.object(settings, "LLM_PROVIDER", "anthropic"):
+            meta = judge_metadata()
+            assert meta["model"] == settings.ANTHROPIC_MODEL
+
+    def test_metadata_openai_model_selected(self):
+        from copilot.config import settings
+
+        with patch.object(settings, "LLM_PROVIDER", "openai"):
+            meta = judge_metadata()
+            assert meta["model"] == settings.OPENAI_MODEL

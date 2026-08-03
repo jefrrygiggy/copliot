@@ -6,7 +6,7 @@ These tests verify that:
 3. ACL filters are properly applied to Milvus and Elasticsearch
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 

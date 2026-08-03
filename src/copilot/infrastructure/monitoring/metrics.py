@@ -24,6 +24,29 @@ rag_latency_seconds = Histogram(
 )
 
 # ---------------------------------------------------------------------------
+# RAG Strategy Metrics (Orchestrator)
+# ---------------------------------------------------------------------------
+
+rag_strategy_selections_total = Counter(
+    "rag_strategy_selections_total",
+    "Total number of strategy selections by the RAG orchestrator",
+    ["strategy"],
+)
+
+rag_strategy_latency_seconds = Histogram(
+    "rag_strategy_latency_seconds",
+    "End-to-end RAG query latency per selected strategy in seconds",
+    ["engine", "strategy"],
+    buckets=(0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
+)
+
+verification_verdicts_total = Counter(
+    "verification_verdicts_total",
+    "Total answer-verification verdicts (pass / warn / fail)",
+    ["verdict", "strategy"],
+)
+
+# ---------------------------------------------------------------------------
 # Retrieval Metrics
 # ---------------------------------------------------------------------------
 

@@ -1,11 +1,21 @@
-"""List knowledge gaps tool — wraps KnowledgeGapService for MCP access."""
+"""List knowledge gaps tool - wraps KnowledgeGapService for MCP access.
+
+Read-only MCP adapter. The DB ``session`` is owned by the
+:class:`ToolExecutor` (the tool never opens its own); the authenticated
+:class:`SecurityContext` (``ctx``) is accepted for consistency. Errors are
+surfaced (the executor owns transaction rollback), not swallowed.
+"""
 
 from __future__ import annotations
 
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from copilot.agent.tools.base import BaseTool, RiskLevel, ToolResult, ToolSpec
 from copilot.agent.tools.registry import ToolRegistry
-from copilot.infrastructure.database.connection import async_session_factory
 from copilot.application.knowledge_gap.service import KnowledgeGapService
+from copilot.domain.auth.value_objects import SecurityContext
 
 
 class ListKnowledgeGapsTool(BaseTool):
@@ -23,30 +33,33 @@ class ListKnowledgeGapsTool(BaseTool):
         self,
         status: str | None = None,
         limit: int = 20,
-        **kwargs,
+        *,
+        ctx: SecurityContext | None = None,
+        session: AsyncSession | None = None,
+        **kwargs: Any,
     ) -> ToolResult:
-        try:
-            async with async_session_factory() as session:
-                service = KnowledgeGapService(session)
-                gaps = await service.list_gaps(status=status, limit=limit)
-                return ToolResult(
-                    success=True,
-                    data={
-                        "gaps": [
-                            {
-                                "id": str(g.id),
-                                "question": g.question,
-                                "gap_type": g.gap_type,
-                                "status": g.status,
-                                "created_at": str(g.created_at) if g.created_at else None,
-                            }
-                            for g in gaps
-                        ],
-                        "total": len(gaps),
-                    },
-                )
-        except Exception as e:
-            return ToolResult(success=False, error=str(e))
+        if session is None:
+            return ToolResult(
+                success=False, error="A DB session must be provided by the executor"
+            )
+        service = KnowledgeGapService(session)
+        gaps = await service.list_gaps(status=status, limit=limit)
+        return ToolResult(
+            success=True,
+            data={
+                "gaps": [
+                    {
+                        "id": str(g.id),
+                        "question": g.question,
+                        "gap_type": g.gap_type,
+                        "status": g.status,
+                        "created_at": str(g.created_at) if g.created_at else None,
+                    }
+                    for g in gaps
+                ],
+                "total": len(gaps),
+            },
+        )
 
 
 ToolRegistry.register(ListKnowledgeGapsTool())

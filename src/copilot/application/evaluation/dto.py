@@ -7,6 +7,7 @@ class DatasetCreateRequest(BaseModel):
     question: str
     ground_truth: str
     expected_documents: list[dict] = []
+    category: str = "general"
 
 
 class EvaluationRunResponse(BaseModel):
@@ -28,6 +29,7 @@ class DatasetItemDTO(BaseModel):
     question: str
     ground_truth: str
     expected_documents: list[dict] = []
+    category: str = "general"
 
 
 class DatasetBulkCreateRequest(BaseModel):

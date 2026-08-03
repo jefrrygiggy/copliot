@@ -2,9 +2,11 @@
 # Enterprise Knowledge Copilot — Middleware Stack
 # ----------------------------------------------------------------------------
 # Note: ports shifted to avoid conflicts with other local containers.
-#   Postgres  -> 25432    Redis   -> 26379    RabbitMQ -> 25672/25673
-#   MinIO     -> 29000/29001        ES  -> 29200    Kibana -> 25601
-#   Milvus    -> 29530/29091        etcd -> 22379
+#   MySQL     -> 23306    Redis   -> 26379    RabbitMQ -> 25672/25673
+#   MinIO     -> 29000/29001        Milvus  -> 29530/29091    etcd -> 22379
+# Elasticsearch was removed (2026-07-13): the BM25 leg of hybrid retrieval
+# is now in-process (rank_bm25 + jieba, DB-sourced corpus), so no ES/Kibana
+# containers are needed. copilot-es-data is left on disk for rollback.
 # Usage:
 #   docker compose -f docker-compose.middleware.yml up -d
 # ============================================================================
@@ -12,21 +14,22 @@
 name: copilot-middleware
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: copilot-postgres
+  mysql:
+    image: mysql:8.4
+    container_name: copilot-mysql
     restart: unless-stopped
     environment:
-      POSTGRES_USER: copilot
-      POSTGRES_PASSWORD: copilot
-      POSTGRES_DB: copilot
+      MYSQL_DATABASE: copilot
+      MYSQL_USER: copilot
+      MYSQL_PASSWORD: copilot
+      MYSQL_ROOT_PASSWORD: copilot-root
       TZ: UTC
     ports:
-      - "25432:5432"
+      - "23306:3306"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U copilot -d copilot"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u copilot -pcopilot --silent"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -117,52 +120,6 @@ services:
       - copilot-net
     restart: "no"
 
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
-    container_name: copilot-elasticsearch
-    restart: unless-stopped
-    environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - xpack.security.http.ssl.enabled=false
-      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
-      - cluster.routing.allocation.disk.threshold_enabled=false
-      - bootstrap.memory_lock=false
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-      nofile:
-        soft: 65536
-        hard: 65536
-    ports:
-      - "29200:9200"
-    volumes:
-      - es_data:/usr/share/elasticsearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s || exit 1"]
-      interval: 10s
-      timeout: 10s
-      retries: 15
-      start_period: 30s
-    networks:
-      - copilot-net
-
-  kibana:
-    image: docker.elastic.co/kibana/kibana:8.15.0
-    container_name: copilot-kibana
-    restart: unless-stopped
-    depends_on:
-      elasticsearch:
-        condition: service_healthy
-    environment:
-      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
-      - xpack.security.enabled=false
-    ports:
-      - "25601:5601"
-    networks:
-      - copilot-net
-
   etcd:
     image: quay.io/coreos/etcd:v3.5.5
     container_name: copilot-etcd
@@ -241,8 +198,8 @@ networks:
     driver: bridge
 
 volumes:
-  postgres_data:
-    name: copilot-postgres-data
+  mysql_data:
+    name: copilot-mysql-data
   redis_data:
     name: copilot-redis-data
   rabbitmq_data:
@@ -251,8 +208,6 @@ volumes:
     name: copilot-minio-data
   minio_milvus_data:
     name: copilot-minio-milvus-data
-  es_data:
-    name: copilot-es-data
   etcd_data:
     name: copilot-etcd-data
   milvus_data:

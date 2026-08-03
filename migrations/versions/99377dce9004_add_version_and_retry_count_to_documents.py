@@ -5,17 +5,16 @@ Revises: b3a1c2d4e5f6
 Create Date: 2026-07-04 13:27:59.575135
 
 """
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = '99377dce9004'
-down_revision: Union[str, None] = 'b3a1c2d4e5f6'
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = 'b3a1c2d4e5f6'
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
@@ -25,8 +24,12 @@ def upgrade() -> None:
     op.add_column('documents', sa.Column('retry_count', sa.Integer(), nullable=True))
     op.execute("UPDATE documents SET version = 1 WHERE version IS NULL")
     op.execute("UPDATE documents SET retry_count = 0 WHERE retry_count IS NULL")
-    op.alter_column('documents', 'version', nullable=False)
-    op.alter_column('documents', 'retry_count', nullable=False)
+    op.alter_column(
+        'documents', 'version', existing_type=sa.Integer(), nullable=False
+    )
+    op.alter_column(
+        'documents', 'retry_count', existing_type=sa.Integer(), nullable=False
+    )
     # ### end Alembic commands ###
 
 

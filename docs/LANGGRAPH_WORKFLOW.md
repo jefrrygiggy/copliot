@@ -44,11 +44,24 @@ Answer Generation
 
 ↓
 
+Rule Verification
+
+↓
+
 Faithfulness Check
 
 ↓
 
-END
+END / Safe Fallback
+
+知识问答主链按职责计为 8 个阶段：意图识别、混合检索、证据门、
+一次有界查询改写、答案生成、规则验证、忠实度检查、安全兜底。
+Chat、Clarification 与 Action Executor 是意图分流支路。复杂问题的拆解
+由外层 Multi-Agent Supervisor 负责，Research 内不再重复做查询理解和多查询扩展。
+外层能力路由区分 `rag_fast / ops / analyst / multi_agent`：单一操作和统计任务
+直接预置对应专家计划，复杂请求才交给 Supervisor 拆解。Supervisor 使用
+LangGraph `Send` 并行派发同一 `parallel_group` 中依赖已满足的步骤，专家输出
+通过 reducer 按 `step_index` 合并。
 
 ---
 
@@ -71,12 +84,27 @@ DocumentGrading -->|pass| GenerateAnswer
 
 DocumentGrading -->|retry| QueryRewrite
 
+DocumentGrading -->|empty after max 1 rewrite| SafeFallback
+
 QueryRewrite --> RetrievalNode
 
-GenerateAnswer --> FaithfulnessCheck
+GenerateAnswer --> RuleVerification
+
+RuleVerification --> FaithfulnessCheck
 
 FaithfulnessCheck --> END
+
+SafeFallback --> END
 ```
+
+图在进程启动时优先连接 Redis `AsyncRedisSaver`，checkpoint `thread_id`
+绑定 `tenant_id:user_id:session_id`，从而支持安全域内断点恢复；Redis 不可用
+时降级为 `InMemorySaver`。
+
+进入图前，规则路由器按 intent、复杂度、关键词和 latency budget 在
+`fast_faq / standard / procedural / deep_research / low_latency /
+high_accuracy` 六档策略中选择，全程不调用 LLM。六档均执行 Dense + BM25
+单查询混合检索，差异体现在 top-k、缓存、上下文预算、来源多样性和验证深度。
 
 ---
 
@@ -205,7 +233,7 @@ class AgentState(TypedDict):
 
 最大：
 
-2
+1
 
 ---
 
@@ -303,15 +331,15 @@ Question
 
 ↓
 
-Milvus
+Milvus dense
 
-*
++
 
-Elasticsearch
+MySQL chunks → in-process BM25
 
 ↓
 
-Merge
+RRF fusion + chunk-id deduplicate + rerank + per-document cap
 
 ↓
 
@@ -323,7 +351,7 @@ retrieved_docs
 
 ---
 
-# RBAC Filter
+# Retrieval ACL Pre-filter
 
 检索前执行权限过滤。
 
@@ -339,13 +367,17 @@ document_acl
 
 禁止返回无权限内容。
 
+父块扩展完成后、上下文送入 LLM 前，再执行一次 fail-closed Context Guard。
+因此权限模型是“存储层预过滤 + 最终上下文边界”，不再在 Rerank 后做重复过滤。
+
 ---
 
 # DocumentGradingNode
 
 目标：
 
-判断检索结果是否足够回答问题。
+判断检索结果是否足够回答问题。`basic/none` 策略复用 Reranker 分数，
+不增加 LLM；仅 `full` 策略调用 LLM 判断覆盖度。
 
 输入：
 
@@ -401,9 +433,7 @@ RETRY
 
 ---
 
-最大重试：
-
-2次
+最大重试：1 次
 
 超过后：
 
@@ -419,7 +449,7 @@ RETRY
 
 策略：
 
-直接调用LLM回答。
+返回确定性的“知识库未覆盖”拒答，不允许脱离文档调用 LLM 猜测。
 
 同时：
 
@@ -518,7 +548,7 @@ Redis
 
 ## Long-Term Memory
 
-PostgreSQL
+MySQL
 
 存储：
 

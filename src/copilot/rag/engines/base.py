@@ -36,6 +36,12 @@ class RAGEngine(Protocol):
         question: str,
         user_id: str,
         session_id: str,
+        strategy_name: str | None = None,
+        *,
+        tenant_id: str = "default",
+        acl_fingerprint: str = "default",
+        security_context_snapshot: dict[str, Any] | None = None,
+        latency_budget: str = "normal",
     ) -> RAGResult:
         """Run the RAG pipeline and return an answer with sources."""
         ...
@@ -45,6 +51,12 @@ class RAGEngine(Protocol):
         question: str,
         user_id: str,
         session_id: str,
+        strategy_name: str | None = None,
+        *,
+        tenant_id: str = "default",
+        acl_fingerprint: str = "default",
+        security_context_snapshot: dict[str, Any] | None = None,
+        latency_budget: str = "normal",
     ) -> AsyncIterator[RAGStreamEvent]:
         """Run the RAG pipeline and emit structured streaming events."""
         ...

@@ -1,4 +1,6 @@
-# System Architecture
+# System Architecture（历史需求草案）
+
+> 本文记录早期 Kafka/Elasticsearch 方案，不代表当前实现。当前系统已采用 RabbitMQ，并以 PostgreSQL `document_chunks` 上的进程内 BM25 替代 Elasticsearch。实现级架构以 [ARCHITECTURE.md](./ARCHITECTURE.md) 和 [INTERVIEW_GUIDE.md](./INTERVIEW_GUIDE.md) 为准。
 
 ## 技术栈
 

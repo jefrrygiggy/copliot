@@ -1,6 +1,6 @@
 """Tests for multi-layer ACL inheritance."""
 
-from copilot.rag.acl import compute_effective_permission, filter_by_acl, EffectivePermission
+from copilot.rag.acl import compute_effective_permission, filter_by_acl
 
 
 def test_public_chunk_allowed():

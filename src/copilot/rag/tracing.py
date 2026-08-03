@@ -68,8 +68,9 @@ _TRACE_STORE: dict[str, RAGTrace] = {}
 async def persist_trace(trace: RAGTrace) -> None:
     """Store trace in Redis with 24h TTL."""
     try:
-        from copilot.infrastructure.redis.client import redis_client
         import json
+
+        from copilot.infrastructure.redis.client import redis_client
         await redis_client.client.set(
             f"rag:trace:{trace.trace_id}",
             json.dumps(trace.to_dict()),
@@ -142,8 +143,9 @@ async def get_trace_async(trace_id: str) -> dict[str, Any] | None:
         return trace.to_dict()
     # Try Redis
     try:
-        from copilot.infrastructure.redis.client import redis_client
         import json
+
+        from copilot.infrastructure.redis.client import redis_client
         data = await redis_client.client.get(f"rag:trace:{trace_id}")
         if data:
             return json.loads(data)
@@ -157,8 +159,9 @@ async def list_traces_async(session_id: str | None = None, limit: int = 50) -> l
     traces = [t.to_dict() for t in _TRACE_STORE.values()]
 
     try:
-        from copilot.infrastructure.redis.client import redis_client
         import json
+
+        from copilot.infrastructure.redis.client import redis_client
         recent_ids = await redis_client.client.lrange("rag:traces:recent", 0, limit - 1)
         memory_ids = {t.get("trace_id") for t in traces}
         for tid in recent_ids:

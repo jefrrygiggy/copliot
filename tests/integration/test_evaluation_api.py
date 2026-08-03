@@ -1,7 +1,12 @@
 """Integration tests for Evaluation API — tests API flow against test database."""
 
-import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from copilot.infrastructure.database.models.role import RoleModel
+from copilot.infrastructure.database.models.user import UserModel
+from tests.conftest import grant_test_permission
 
 
 async def _register_and_login(client: AsyncClient, username: str = "evaluser") -> str:
@@ -16,6 +21,12 @@ async def _register_and_login(client: AsyncClient, username: str = "evaluser") -
     return login_resp.json()["access_token"]
 
 
+async def _grant_admin(db: AsyncSession, username: str) -> None:
+    user = (await db.execute(select(UserModel).where(UserModel.username == username))).scalar_one()
+    user.roles.append(RoleModel(name="Test Admin", code="ADMIN", description=None))
+    await db.commit()
+
+
 class TestEvaluationDatasets:
     async def test_create_dataset_requires_auth(self, client: AsyncClient) -> None:
         response = await client.post(
@@ -24,8 +35,18 @@ class TestEvaluationDatasets:
         )
         assert response.status_code in (401, 403)
 
-    async def test_create_dataset(self, client: AsyncClient) -> None:
+    async def test_non_admin_cannot_create_dataset(self, client: AsyncClient) -> None:
         token = await _register_and_login(client, "createuser")
+        response = await client.post(
+            "/api/v1/evaluation/datasets",
+            json={"question": "Q", "ground_truth": "A", "expected_documents": []},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 403
+
+    async def test_admin_can_create_dataset(self, client: AsyncClient, db_session: AsyncSession) -> None:
+        token = await _register_and_login(client, "createadmin")
+        await _grant_admin(db_session, "createadmin")
         response = await client.post(
             "/api/v1/evaluation/datasets",
             json={
@@ -40,8 +61,21 @@ class TestEvaluationDatasets:
         assert data["question"] == "报销流程是什么？"
         assert "id" in data
 
-    async def test_list_datasets(self, client: AsyncClient) -> None:
+    async def test_capability_holder_can_create_dataset(
+        self, client: AsyncClient
+    ) -> None:
+        token = await _register_and_login(client, "evaluationoperator")
+        await grant_test_permission("evaluationoperator", "evaluation:run")
+        response = await client.post(
+            "/api/v1/evaluation/datasets",
+            json={"question": "Q", "ground_truth": "A", "expected_documents": []},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+    async def test_list_datasets(self, client: AsyncClient, db_session: AsyncSession) -> None:
         token = await _register_and_login(client, "listevaluser")
+        await _grant_admin(db_session, "listevaluser")
         # Create one first
         await client.post(
             "/api/v1/evaluation/datasets",
@@ -59,8 +93,9 @@ class TestEvaluationDatasets:
 
 
 class TestEvaluationRun:
-    async def test_run_evaluation(self, client: AsyncClient) -> None:
+    async def test_run_evaluation(self, client: AsyncClient, db_session: AsyncSession) -> None:
         token = await _register_and_login(client, "runuser")
+        await _grant_admin(db_session, "runuser")
         # Create a dataset first
         await client.post(
             "/api/v1/evaluation/datasets",
@@ -77,8 +112,9 @@ class TestEvaluationRun:
         assert "total" in data
         assert data["total"] >= 1
 
-    async def test_run_evaluation_empty_dataset(self, client: AsyncClient) -> None:
+    async def test_run_evaluation_empty_dataset(self, client: AsyncClient, db_session: AsyncSession) -> None:
         token = await _register_and_login(client, "emptyrunuser")
+        await _grant_admin(db_session, "emptyrunuser")
         response = await client.post(
             "/api/v1/evaluation/run",
             headers={"Authorization": f"Bearer {token}"},

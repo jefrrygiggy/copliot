@@ -108,7 +108,7 @@ score(d) = Σ 1 / (k + rank_i(d))
 
 ### 策略不是“换检索器”
 
-`fast_faq`、`standard`、`procedural`、`deep_research`、`low_latency`、`high_accuracy` 都执行 hybrid + rerank，区别是 multi-query、召回/重排 top-k、缓存、上下文预算和验证等级。这样保证产品规则“永远混合检索”不会被性能策略绕过。
+`fast_faq`、`standard`、`deep_research`三档都执行hybrid+rerank，区别是multi-query、召回/重排TopK、缓存、上下文预算和验证等级。这样保证产品规则“永远混合检索”不会被性能策略绕过。
 
 ## 4. 离线文档链路与一致性
 

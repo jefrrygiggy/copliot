@@ -37,6 +37,14 @@ def test_validate_upload_rejects_unknown_extension() -> None:
         v.validate_upload("malware.exe", "application/octet-stream", 10, b"\x00")
 
 
+@pytest.mark.parametrize("filename", ["legacy.doc", "sheet.xlsx", "slides.pptx"])
+def test_validate_upload_rejects_formats_outside_the_four_type_contract(
+    filename: str,
+) -> None:
+    with pytest.raises(InvalidFileTypeError):
+        v.validate_upload(filename, "application/octet-stream", 4, b"data")
+
+
 def test_validate_upload_accepts_known_extension_txt() -> None:
     # No signature requirement for text; size tiny; should not raise.
     v.validate_upload("notes.txt", "text/plain", 4, b"hi")

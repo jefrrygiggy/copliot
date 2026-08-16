@@ -225,12 +225,7 @@ def sample_document() -> DocumentModel:
 
 class TestAllowedFileTypes:
     def test_allowed_file_types(self) -> None:
-        assert "pdf" in ALLOWED_FILE_TYPES
-        assert "docx" in ALLOWED_FILE_TYPES
-        assert "txt" in ALLOWED_FILE_TYPES
-        assert "md" in ALLOWED_FILE_TYPES
-        assert "xlsx" in ALLOWED_FILE_TYPES
-        assert "pptx" in ALLOWED_FILE_TYPES
+        assert frozenset({"pdf", "docx", "txt", "md"}) == ALLOWED_FILE_TYPES
 
 
 # --------------------------------------------------------------------------- #
@@ -733,6 +728,35 @@ class TestStatusTransitionsAsync:
 
         await repo.update_status_transitioned(existing.id, DocumentStatus.INDEXING)
         mock_session.execute.assert_called_once()
+
+
+class TestReprocess:
+    async def test_ready_document_reprocesses_without_upload(
+        self,
+        service: DocumentService,
+        storage: FakeStorage,
+        publisher: FakePublisher,
+    ) -> None:
+        existing = _dto(status="READY", version=3)
+        service.repo.get_by_id = AsyncMock(return_value=existing)
+        service.repo.update_document = AsyncMock(side_effect=lambda document: document)
+
+        updated = await service.reprocess(existing.id)
+
+        assert updated.status == "PROCESSING"
+        assert updated.version == 4
+        assert updated.object_key == existing.object_key
+        assert storage.put_calls == []
+        assert publisher.published[0][0] == "document.parse"
+
+    async def test_inflight_document_cannot_be_reprocessed(
+        self, service: DocumentService
+    ) -> None:
+        existing = _dto(status="PROCESSING")
+        service.repo.get_by_id = AsyncMock(return_value=existing)
+
+        with pytest.raises(DocumentStatusError):
+            await service.reprocess(existing.id)
 
 
 # --------------------------------------------------------------------------- #

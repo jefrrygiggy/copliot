@@ -44,7 +44,7 @@ contract-B ``aretrieve`` method is the new public entry point used by
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from llama_index.core.embeddings.mock_embed_model import MockEmbedding
@@ -52,6 +52,7 @@ from llama_index.core.indices.vector_store import VectorStoreIndex
 from llama_index.core.retrievers import BaseRetriever, VectorIndexRetriever
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from llama_index.core.vector_stores.types import (
+    FilterCondition,
     FilterOperator,
     MetadataFilter,
     MetadataFilters,
@@ -156,6 +157,64 @@ def _document_id(node: Any) -> str:
     return ""
 
 
+def _document_version(node: Any) -> int | None:
+    """Return the persisted chunk version, rejecting malformed values."""
+    value = (node.metadata or {}).get("document_version")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _filter_active_nodes(
+    nodes: Sequence[NodeWithScore],
+    active_document_versions: Mapping[str, int],
+) -> list[NodeWithScore]:
+    """Fail closed unless both document id and chunk version are active."""
+    return [
+        nws
+        for nws in nodes
+        if (
+            (doc_id := _document_id(nws.node)) in active_document_versions
+            and _document_version(nws.node) == active_document_versions[doc_id]
+        )
+    ]
+
+
+async def _load_active_document_versions(
+    accessible_document_ids: list[str] | None,
+) -> dict[str, int]:
+    """Load the request's serving-version snapshot from MySQL.
+
+    Only documents whose active projection is ``INDEXED``/``READY`` enter the
+    snapshot. This excludes an initial v1 whose default ``active_version=1``
+    is still being parsed, while preserving an already-active old version when
+    a later ``pending_version`` is built. Combining the snapshot with the ACL
+    id set makes both retrieval legs fail closed.
+    """
+    from sqlalchemy import select
+
+    from copilot.infrastructure.database.connection import async_session_factory
+    from copilot.infrastructure.database.models.document import DocumentModel
+
+    active_version = getattr(DocumentModel, "active_version", None)
+    if active_version is None:
+        # Rolling-deploy guard: until the persistence migration lands there is
+        # no safe way to distinguish active and pending versions.
+        logger.warning("DocumentModel.active_version is unavailable; retrieval denied")
+        return {}
+
+    stmt = select(DocumentModel.id, active_version).where(
+        active_version.is_not(None),
+        DocumentModel.status.in_(("INDEXED", "READY")),
+    )
+    if accessible_document_ids is not None:
+        stmt = stmt.where(DocumentModel.id.in_(accessible_document_ids))
+    async with async_session_factory() as session:
+        rows = (await session.execute(stmt)).all()
+    return {str(document_id): int(version) for document_id, version in rows}
+
+
 def _node_to_dict(nws: NodeWithScore, source_label: str = "") -> dict:
     """Map a NodeWithScore to the contract-B dict shape."""
     node = nws.node
@@ -167,6 +226,7 @@ def _node_to_dict(nws: NodeWithScore, source_label: str = "") -> dict:
         "score": float(nws.score or 0.0),
         "source": source_label or doc_id,
         "document_id": doc_id,
+        "document_version": _document_version(node),
         "department_ids": _split_csv(meta.get("department_ids")),
         "role_ids": _split_csv(meta.get("role_ids")),
         "title": meta.get("title", "") or "",
@@ -175,6 +235,13 @@ def _node_to_dict(nws: NodeWithScore, source_label: str = "") -> dict:
         "chunk_type": meta.get("chunk_type", "child") or "child",
         "chunk_strategy": meta.get("chunk_strategy", "fixed_window") or "fixed_window",
         "section_title": meta.get("section_title", "") or "",
+        "heading_path": meta.get("heading_path", []) or [],
+        "element_ids": meta.get("element_ids", []) or [],
+        "element_types": meta.get("element_types", []) or [],
+        "page_start": meta.get("page_start"),
+        "page_end": meta.get("page_end"),
+        "token_count": meta.get("token_count", 0) or 0,
+        "parser": meta.get("parser", "") or "",
     }
 
 
@@ -182,7 +249,9 @@ def _node_to_dict(nws: NodeWithScore, source_label: str = "") -> dict:
 # Per-store retrievers
 # ---------------------------------------------------------------------------
 def _build_milvus_retriever(
-    accessible_document_ids: list[str] | None, top_k: int
+    accessible_document_ids: list[str] | None,
+    top_k: int,
+    active_document_versions: Mapping[str, int] | None = None,
 ) -> VectorIndexRetriever:
     """Build a dense Milvus retriever with the ACL IN filter pushed down.
 
@@ -194,16 +263,36 @@ def _build_milvus_retriever(
     store = get_milvus_vector_store()
     index = VectorStoreIndex.from_vector_store(store, embed_model=_mock_embed())
 
-    filters: MetadataFilters | None = None
+    filter_parts: list[MetadataFilter | MetadataFilters] = []
     if accessible_document_ids is not None:
+        filter_parts.append(
+            MetadataFilter(
+                key="document_id",
+                value=list(accessible_document_ids),
+                operator=FilterOperator.IN,
+            )
+        )
+
+    if active_document_versions is not None:
+        version_pairs = [
+            MetadataFilters(
+                filters=[
+                    MetadataFilter(key="document_id", value=doc_id),
+                    MetadataFilter(key="document_version", value=version),
+                ],
+                condition=FilterCondition.AND,
+            )
+            for doc_id, version in active_document_versions.items()
+        ]
+        filter_parts.append(
+            MetadataFilters(filters=version_pairs, condition=FilterCondition.OR)
+        )
+
+    filters: MetadataFilters | None = None
+    if filter_parts:
         filters = MetadataFilters(
-            filters=[
-                MetadataFilter(
-                    key="document_id",
-                    value=list(accessible_document_ids),
-                    operator=FilterOperator.IN,
-                )
-            ]
+            filters=filter_parts,
+            condition=FilterCondition.AND,
         )
 
     return VectorIndexRetriever(
@@ -220,9 +309,14 @@ async def _milvus_aretrieve(
     query_vector: list[float],
     top_k: int,
     accessible_document_ids: list[str] | None,
+    active_document_versions: Mapping[str, int] | None = None,
 ) -> list[NodeWithScore]:
     """Dense retrieval from Milvus. Caller handles try/except + degradation."""
-    retriever = _build_milvus_retriever(accessible_document_ids, top_k)
+    retriever = _build_milvus_retriever(
+        accessible_document_ids,
+        top_k,
+        active_document_versions,
+    )
     bundle = QueryBundle(query_str=query, embedding=query_vector)
     return await retriever.aretrieve(bundle)
 
@@ -231,6 +325,7 @@ async def _bm25_aretrieve(
     query: str,
     top_k: int,
     accessible_document_ids: list[str] | None,
+    active_document_versions: Mapping[str, int] | None = None,
 ) -> list[NodeWithScore]:
     """In-process BM25 retrieval over the DB chunk corpus.
 
@@ -241,7 +336,12 @@ async def _bm25_aretrieve(
     """
     from copilot.infrastructure.llamaindex.bm25 import bm25_aretrieve
 
-    return await bm25_aretrieve(query, top_k, accessible_document_ids)
+    return await bm25_aretrieve(
+        query,
+        top_k,
+        accessible_document_ids,
+        active_document_versions=active_document_versions,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +393,19 @@ class HybridLlamaRetriever(BaseRetriever):
         if accessible_document_ids is not None and len(accessible_document_ids) == 0:
             return []
 
+        # Capture one active-version snapshot for both retrieval legs and the
+        # final context guard. Any DB/schema failure denies retrieval because
+        # falling back to an unversioned corpus could expose pending content.
+        try:
+            active_document_versions = await _load_active_document_versions(
+                accessible_document_ids
+            )
+        except Exception as e:
+            logger.warning("Active document versions unavailable; retrieval denied: %s", e)
+            return []
+        if not active_document_versions:
+            return []
+
         # Embed query; on failure degrade to BM25-only (BC-011). BM25 needs no
         # vector, so unlike the old ES leg it still yields results here.
         query_vector: list[float] = []
@@ -310,7 +423,11 @@ class HybridLlamaRetriever(BaseRetriever):
         if query_vector:
             try:
                 milvus_nodes = await _milvus_aretrieve(
-                    query, query_vector, top_k, accessible_document_ids
+                    query,
+                    query_vector,
+                    top_k,
+                    accessible_document_ids,
+                    active_document_versions,
                 )
             except Exception as e:
                 logger.warning("Milvus unavailable, degrading to BM25-only: %s", e)
@@ -328,11 +445,22 @@ class HybridLlamaRetriever(BaseRetriever):
         if hybrid_enabled:
             try:
                 bm25_nodes = await _bm25_aretrieve(
-                    query, top_k, accessible_document_ids
+                    query,
+                    top_k,
+                    accessible_document_ids,
+                    active_document_versions,
                 )
             except Exception as e:
                 logger.warning("BM25 unavailable, degrading to Milvus-only: %s", e)
                 degradation_events_total.labels(component="bm25").inc()
+
+        # Storage filters are an optimisation/security boundary, not the sole
+        # guard: adapters and caches can return stale rows. Revalidate each leg
+        # before fusion so an old-version duplicate cannot influence ranking.
+        milvus_nodes = _filter_active_nodes(
+            milvus_nodes, active_document_versions
+        )
+        bm25_nodes = _filter_active_nodes(bm25_nodes, active_document_versions)
 
         if hybrid_enabled:
             # RRF-merge the two lists (k=60), dedup by stable chunk id.
@@ -342,6 +470,11 @@ class HybridLlamaRetriever(BaseRetriever):
             fused = sorted(
                 milvus_nodes, key=lambda x: x.score or 0.0, reverse=True
             )[:top_k]
+
+        # Deliberately repeat the pair guard on the fused boundary. Besides
+        # making the returned-context invariant explicit, this protects future
+        # fusion implementations that may manufacture/replace node objects.
+        fused = _filter_active_nodes(fused, active_document_versions)
 
         # Record real per-source hit counts here (where they are known); the
         # retrieval node only sees the fused list and cannot break it apart, so
@@ -393,6 +526,7 @@ class HybridLlamaRetriever(BaseRetriever):
                 metadata={
                     "source": doc.get("source", ""),
                     "document_id": doc.get("document_id", ""),
+                    "document_version": doc.get("document_version"),
                     "department_ids": doc.get("department_ids", []),
                     "role_ids": doc.get("role_ids", []),
                     "title": doc.get("title", ""),
@@ -401,6 +535,13 @@ class HybridLlamaRetriever(BaseRetriever):
                     "chunk_type": doc.get("chunk_type", "child"),
                     "chunk_strategy": doc.get("chunk_strategy", "fixed_window"),
                     "section_title": doc.get("section_title", ""),
+                    "heading_path": doc.get("heading_path", []),
+                    "element_ids": doc.get("element_ids", []),
+                    "element_types": doc.get("element_types", []),
+                    "page_start": doc.get("page_start"),
+                    "page_end": doc.get("page_end"),
+                    "token_count": doc.get("token_count", 0),
+                    "parser": doc.get("parser", ""),
                 },
             )
             nodes.append(NodeWithScore(node=node, score=doc.get("score", 0.0)))

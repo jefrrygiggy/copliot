@@ -10,21 +10,25 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Command, Send
 
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
-from copilot.multi_agent.state import Plan
+from copilot.multi_agent.capabilities import (
+    canonical_agent_name,
+    is_plannable_agent,
+    planner_capabilities_prompt,
+)
+from copilot.multi_agent.state import Plan, PlanStep
 
 PLAN_PROMPT = """你是任务规划器。把用户请求分解成可由专家 agent 执行的步骤。
 
-可用专家：
-- research: 检索知识库回答问题（基于 RAG）
-- ops: 执行操作（上传/删除/改权限文档、解决知识缺口、运行评估）
-- analyst: 跑评测、统计知识缺口、出数据洞察
-- reviewer: 校验答案的事实一致性与引用覆盖
+可用能力：
+{capabilities}
 
 规则：
 1. 步骤数 1-5 步，能少则少
 2. 标注每步依赖哪些前序步骤（下标从0开始，空数组表示可立即执行）
 3. 标出可并行的步骤组
-4. 若含 ops 的 HIGH 风险操作（删除/改权限），设 needs_human_approval=true
+4. 若含 ops 的 HIGH 风险操作（例如修改文档 ACL），设 needs_human_approval=true
+5. 简单FAQ不要使用 reviewer；仅当跨多文档、涉及金额/制度/合规、存在结论冲突，或用户明确要求核查时加入 reviewer
+6. reviewer 必须依赖它要复核的 research 步骤
 
 返回 JSON：
 {{"steps":[{{"agent":"...","task":"...","depends_on":[]}}],
@@ -33,14 +37,19 @@ PLAN_PROMPT = """你是任务规划器。把用户请求分解成可由专家 ag
 
 只返回 JSON。用户请求：{question}"""
 
-SYNTHESIS_PROMPT = """你是综合者。根据各专家 agent 的输出，给用户一个连贯的最终回答。
+SYNTHESIS_PROMPT = """你是综合者。根据各能力节点的输出，给用户一个连贯的最终回答。
 
 原始问题：{question}
 
-各 agent 输出：
+各能力节点输出：
 {agent_outputs}
 
-要求：综合所有信息，不要遗漏关键结论，不要重复。直接回答用户，不要加"根据各 agent"之类的元叙述。"""
+要求：
+1. 只使用输出中已有的事实，不补充未经检索的新事实
+2. 保留 Research 输出中的 [N] 引用标记
+3. 综合所有信息，不遗漏关键结论，不重复
+4. 直接回答用户，不要加"根据各 agent"之类的元叙述
+"""
 
 
 class SupervisorNode:
@@ -50,7 +59,10 @@ class SupervisorNode:
         self.llm = get_chat_llm(temperature=0)
         self.synthesis_llm = get_chat_llm(temperature=0, streaming=True)
 
-    async def __call__(self, state: dict[str, Any]) -> dict[str, Any] | Command:
+    async def __call__(
+        self,
+        state: dict[str, Any],
+    ) -> dict[str, Any] | Command[Any]:
         # 防环
         handoff_count = state.get("handoff_count", 0)
         if handoff_count >= self.MAX_HANDOFFS:
@@ -77,7 +89,10 @@ class SupervisorNode:
         question = state["question"]
         try:
             resp = await self.llm.ainvoke(
-                [SystemMessage(content=PLAN_PROMPT.format(question=question)),
+                [SystemMessage(content=PLAN_PROMPT.format(
+                    question=question,
+                    capabilities=planner_capabilities_prompt(),
+                )),
                  HumanMessage(content=question)]
             )
             plan = self._parse_plan(extract_text(resp))
@@ -102,7 +117,7 @@ class SupervisorNode:
         state: dict[str, Any],
         *,
         persist_update: dict[str, Any] | None = None,
-    ) -> dict[str, str] | Command:
+    ) -> dict[str, str] | Command[Any]:
         """Dispatch one ready parallel group using LangGraph ``Send`` packets."""
         plan = state["plan"]
         outputs = state.get("agent_outputs", [])
@@ -159,22 +174,39 @@ class SupervisorNode:
             text = re.sub(r"\s*```$", "", text)
         data = json.loads(text)
         raw_steps = data["steps"][:5]
-        allowed_agents = {"research", "ops", "analyst", "reviewer"}
-        steps = []
-        for index, raw_step in enumerate(raw_steps):
-            agent = str(raw_step.get("agent", "research")).lower()
-            dependencies = [
-                dependency
-                for dependency in raw_step.get("depends_on", [])
-                if isinstance(dependency, int) and 0 <= dependency < index
-            ]
-            steps.append(
-                {
-                    "agent": agent if agent in allowed_agents else "research",
-                    "task": str(raw_step.get("task") or ""),
-                    "depends_on": dependencies,
-                }
-            )
+        retained: list[tuple[int, dict[str, Any], str]] = []
+        index_map: dict[int, int] = {}
+        for old_index, raw_step in enumerate(raw_steps):
+            raw_agent = str(raw_step.get("agent", "research")).lower()
+            agent = canonical_agent_name(raw_agent)
+            if not is_plannable_agent(agent):
+                agent = "research"
+            index_map[old_index] = len(retained)
+            retained.append((old_index, raw_step, agent))
+
+        steps: list[PlanStep] = []
+        for old_index, raw_step, agent in retained:
+            dependencies = []
+            for dependency in raw_step.get("depends_on", []):
+                if (
+                    isinstance(dependency, int)
+                    and dependency < old_index
+                    and dependency in index_map
+                ):
+                    dependencies.append(index_map[dependency])
+            if agent == "reviewer":
+                research_dependencies = [
+                    new_index
+                    for new_index, (_, _, prior_agent) in enumerate(retained)
+                    if new_index < index_map[old_index] and prior_agent == "research"
+                ]
+                dependencies = sorted(set(dependencies + research_dependencies))
+            step: PlanStep = {
+                "agent": agent,
+                "task": str(raw_step.get("task") or ""),
+                "depends_on": dependencies,
+            }
+            steps.append(step)
         if not steps:
             raise ValueError("Supervisor returned an empty plan")
 
@@ -182,11 +214,11 @@ class SupervisorNode:
         assigned: set[int] = set()
         for raw_group in data.get("parallel_groups", []):
             group = [
-                index
+                index_map[index]
                 for index in raw_group
                 if isinstance(index, int)
-                and 0 <= index < len(steps)
-                and index not in assigned
+                and index in index_map
+                and index_map[index] not in assigned
             ]
             if group:
                 groups.append(group)

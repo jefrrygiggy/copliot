@@ -27,8 +27,32 @@ class DocumentDTO:
     status: str
     tenant_id: str = "default"
     version: int = 1
+    active_version: int = 1
+    pending_version: int | None = None
     retry_count: int | None = None
     created_at: str | None = None
+
+
+@dataclass(frozen=True)
+class DocumentVersionDTO:
+    """Immutable content snapshot processed by the document pipeline."""
+
+    document_id: str
+    version: int
+    title: str
+    filename: str
+    object_key: str
+    file_size: int
+    file_type: str
+    document_hash: str
+    status: str
+    parser_version: str | None = None
+    chunker_version: str | None = None
+    embedding_version: str | None = None
+    error: str | None = None
+    id: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,7 +76,19 @@ class DocumentResponse(BaseModel):
     file_size: int
     file_type: str
     status: str
+    version: int = 1
+    active_version: int = 1
+    pending_version: int | None = None
     created_at: str | None = None
+
+
+class DocumentContentUpdateResponse(BaseModel):
+    document_id: str
+    version: int
+    active_version: int
+    pending_version: int | None = None
+    status: str
+    changed: bool
 
 
 class ACLUpdateRequest(BaseModel):

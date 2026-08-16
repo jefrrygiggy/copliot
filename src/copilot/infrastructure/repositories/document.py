@@ -18,22 +18,35 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import delete, exists, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from copilot.application.document.dto import DocumentACLDTO, DocumentDTO
+from copilot.application.document.dto import (
+    DocumentACLDTO,
+    DocumentDTO,
+    DocumentVersionDTO,
+)
 from copilot.domain.document.entities import (
     DocumentStatus,
     allowed_previous_statuses,
     is_document_transition_allowed,
 )
-from copilot.domain.document.exceptions import DocumentNotFoundError, DocumentStatusError
+from copilot.domain.document.exceptions import (
+    DocumentNotFoundError,
+    DocumentStatusError,
+    DocumentVersionConflictError,
+)
 from copilot.infrastructure.database.models.document import (
     DocumentACLModel,
     DocumentChunkModel,
     DocumentModel,
+    DocumentVersionModel,
+    TenantCorpusVersionModel,
 )
 
 # Mutable ORM-model columns a DocumentDTO carries. Centralised so the create
@@ -49,6 +62,8 @@ _DTO_FIELDS: tuple[str, ...] = (
     "tenant_id",
     "status",
     "version",
+    "active_version",
+    "pending_version",
     "retry_count",
 )
 
@@ -74,10 +89,58 @@ def _to_dto(model: DocumentModel) -> DocumentDTO:
         tenant_id=model.tenant_id or "default",
         status=model.status,
         version=int(model.version or 1),
+        active_version=int(model.active_version or model.version or 1),
+        pending_version=int(model.pending_version) if model.pending_version is not None else None,
         retry_count=int(model.retry_count) if model.retry_count is not None else None,
-        created_at=created_at.isoformat() if isinstance(created_at, datetime) else (
-            str(created_at) if created_at is not None else None
-        ),
+        created_at=created_at.isoformat()
+        if isinstance(created_at, datetime)
+        else (str(created_at) if created_at is not None else None),
+    )
+
+
+def _timestamp(value: object) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value) if value is not None else None
+
+
+def _to_version_dto(model: DocumentVersionModel) -> DocumentVersionDTO:
+    return DocumentVersionDTO(
+        id=str(model.id),
+        document_id=str(model.document_id),
+        version=int(model.version),
+        title=model.title,
+        filename=model.filename,
+        object_key=model.object_key,
+        file_size=int(model.file_size or 0),
+        file_type=model.file_type,
+        document_hash=model.document_hash,
+        status=model.status,
+        parser_version=model.parser_version,
+        chunker_version=model.chunker_version,
+        embedding_version=model.embedding_version,
+        error=model.error,
+        created_at=_timestamp(model.created_at),
+        updated_at=_timestamp(model.updated_at),
+    )
+
+
+def _version_model(version: DocumentVersionDTO) -> DocumentVersionModel:
+    return DocumentVersionModel(
+        id=version.id or str(uuid4()),
+        document_id=version.document_id,
+        version=version.version,
+        title=version.title,
+        filename=version.filename,
+        object_key=version.object_key,
+        file_size=version.file_size,
+        file_type=version.file_type,
+        document_hash=version.document_hash,
+        status=version.status,
+        parser_version=version.parser_version,
+        chunker_version=version.chunker_version,
+        embedding_version=version.embedding_version,
+        error=version.error,
     )
 
 
@@ -114,10 +177,31 @@ class DocumentRepository:
             tenant_id=doc.tenant_id or "default",
             status=doc.status,
             version=doc.version,
+            active_version=doc.active_version,
+            pending_version=doc.version,
             retry_count=doc.retry_count if doc.retry_count is not None else 0,
+        )
+        model.versions.append(
+            _version_model(
+                DocumentVersionDTO(
+                    document_id=doc.id,
+                    version=doc.version,
+                    title=doc.title,
+                    filename=doc.filename,
+                    object_key=doc.object_key,
+                    file_size=doc.file_size,
+                    file_type=doc.file_type,
+                    document_hash=doc.document_hash,
+                    status=doc.status,
+                )
+            )
         )
         self.session.add(model)
         await self.session.flush()
+        # MySQL may not populate server-default timestamp columns through
+        # INSERT..RETURNING. Explicit async refresh prevents _to_dto from
+        # triggering an implicit lazy load outside SQLAlchemy's greenlet.
+        await self.session.refresh(model)
         return _to_dto(model)
 
     async def update_document(self, doc: DocumentDTO) -> DocumentDTO:
@@ -129,9 +213,7 @@ class DocumentRepository:
         matches ``doc.id`` so the caller does not silently no-op.
         """
         values: dict[str, object] = {field: getattr(doc, field) for field in _DTO_FIELDS}
-        result = await self.session.execute(
-            update(DocumentModel).where(DocumentModel.id == doc.id).values(**values)
-        )
+        result = await self.session.execute(update(DocumentModel).where(DocumentModel.id == doc.id).values(**values))
         rowcount = getattr(result, "rowcount", None) or 0
         if rowcount == 0:
             raise DocumentNotFoundError(f"Document {doc.id} not found")
@@ -141,10 +223,261 @@ class DocumentRepository:
         assert refreshed is not None
         return refreshed
 
-    async def get_by_id(self, doc_id: str) -> DocumentDTO | None:
+    async def ensure_version(self, version: DocumentVersionDTO) -> DocumentVersionDTO:
+        """Insert an immutable snapshot if absent and return the stored row."""
+        existing = await self.get_version(version.document_id, version.version)
+        if existing is not None:
+            immutable_fields = (
+                "title",
+                "filename",
+                "object_key",
+                "file_size",
+                "file_type",
+                "document_hash",
+                "parser_version",
+                "chunker_version",
+                "embedding_version",
+            )
+            if any(getattr(existing, field) != getattr(version, field) for field in immutable_fields):
+                raise DocumentVersionConflictError(
+                    f"Document {version.document_id} version {version.version} already has different content",
+                    expected_version=version.version,
+                    actual_version=existing.version,
+                )
+            return existing
+
+        model = _version_model(version)
+        self.session.add(model)
+        await self.session.flush()
+        await self.session.refresh(model)
+        return _to_version_dto(model)
+
+    async def get_version(self, document_id: str, version: int) -> DocumentVersionDTO | None:
         result = await self.session.execute(
-            select(DocumentModel).where(DocumentModel.id == doc_id)
+            select(DocumentVersionModel).where(
+                DocumentVersionModel.document_id == document_id,
+                DocumentVersionModel.version == version,
+            )
         )
+        model = result.scalar_one_or_none()
+        return _to_version_dto(model) if model is not None else None
+
+    async def get_pending_version(self, document_id: str) -> DocumentVersionDTO | None:
+        result = await self.session.execute(
+            select(DocumentVersionModel)
+            .join(
+                DocumentModel,
+                (DocumentModel.id == DocumentVersionModel.document_id)
+                & (DocumentModel.pending_version == DocumentVersionModel.version),
+            )
+            .where(DocumentModel.id == document_id)
+        )
+        model = result.scalar_one_or_none()
+        return _to_version_dto(model) if model is not None else None
+
+    async def stage_content_update(
+        self,
+        document_id: str,
+        expected_version: int,
+        version: DocumentVersionDTO,
+    ) -> DocumentDTO:
+        """Reserve the next pending version with a single compare-and-swap."""
+        if version.document_id != document_id or version.version != expected_version + 1:
+            raise DocumentVersionConflictError(
+                f"Expected document {document_id} version {expected_version + 1}, "
+                f"got {version.document_id} version {version.version}",
+                expected_version=expected_version,
+                actual_version=version.version,
+            )
+
+        result = await self.session.execute(
+            update(DocumentModel)
+            .where(
+                DocumentModel.id == document_id,
+                DocumentModel.version == expected_version,
+                DocumentModel.pending_version.is_(None),
+                DocumentModel.status != DocumentStatus.DELETED.value,
+            )
+            .values(version=version.version, pending_version=version.version)
+        )
+        if (getattr(result, "rowcount", None) or 0) != 1:
+            actual_result = await self.session.execute(
+                select(DocumentModel.version).where(DocumentModel.id == document_id)
+            )
+            actual_version = actual_result.scalar_one_or_none()
+            raise DocumentVersionConflictError(
+                f"Document {document_id} no longer has ETag version "
+                f"{expected_version} or already has a pending version",
+                expected_version=expected_version,
+                actual_version=int(actual_version) if actual_version is not None else None,
+            )
+
+        # Deliberately insert only after the CAS. A losing writer therefore
+        # cannot leave an unattached snapshot in document_versions.
+        await self.ensure_version(version)
+        refreshed = await self.get_by_id(document_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def set_version_status(
+        self,
+        document_id: str,
+        version: int,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        """Advance pipeline state without replacing immutable snapshot data."""
+        result = await self.session.execute(
+            update(DocumentVersionModel)
+            .where(
+                DocumentVersionModel.document_id == document_id,
+                DocumentVersionModel.version == version,
+            )
+            .values(status=status, error=error)
+        )
+        if (getattr(result, "rowcount", None) or 0) == 0 and await self.get_version(document_id, version) is None:
+            raise DocumentNotFoundError(f"Document {document_id} version {version} not found")
+
+        # Initial v1 has no prior active corpus to preserve. Later pending
+        # builds leave documents.status untouched until activation.
+        await self.session.execute(
+            update(DocumentModel)
+            .where(
+                DocumentModel.id == document_id,
+                DocumentModel.active_version == version,
+                DocumentModel.pending_version == version,
+            )
+            .values(status=status)
+        )
+        if status == DocumentStatus.FAILED.value:
+            await self.session.execute(
+                update(DocumentModel)
+                .where(
+                    DocumentModel.id == document_id,
+                    DocumentModel.pending_version == version,
+                )
+                .values(pending_version=None)
+            )
+
+    async def is_version_processable(self, document_id: str, version: int) -> bool:
+        result = await self.session.execute(
+            select(
+                DocumentModel.status,
+                DocumentModel.active_version,
+                DocumentModel.pending_version,
+            ).where(DocumentModel.id == document_id)
+        )
+        row = result.one_or_none()
+        if row is None or row.status == DocumentStatus.DELETED.value:
+            return False
+        return row.pending_version == version or (
+            row.pending_version is None
+            and row.active_version == version == 1
+            and row.status
+            in {
+                DocumentStatus.UPLOADING.value,
+                DocumentStatus.PROCESSING.value,
+                DocumentStatus.INDEXING.value,
+            }
+        )
+
+    async def activate_version(self, document_id: str, version: int) -> DocumentDTO:
+        """Atomically publish a built snapshot and invalidate the tenant corpus."""
+        doc_result = await self.session.execute(
+            select(DocumentModel).where(DocumentModel.id == document_id).with_for_update()
+        )
+        document = doc_result.scalar_one_or_none()
+        if document is None:
+            raise DocumentNotFoundError(f"Document {document_id} not found")
+        if document.status == DocumentStatus.DELETED.value or document.pending_version != version:
+            raise DocumentVersionConflictError(
+                f"Document {document_id} does not have pending version {version}",
+                expected_version=version,
+                actual_version=int(document.version),
+            )
+
+        version_result = await self.session.execute(
+            select(DocumentVersionModel)
+            .where(
+                DocumentVersionModel.document_id == document_id,
+                DocumentVersionModel.version == version,
+            )
+            .with_for_update()
+        )
+        snapshot = version_result.scalar_one_or_none()
+        if snapshot is None:
+            raise DocumentNotFoundError(f"Document {document_id} version {version} not found")
+
+        for field in (
+            "title",
+            "filename",
+            "object_key",
+            "file_size",
+            "file_type",
+            "document_hash",
+        ):
+            setattr(document, field, getattr(snapshot, field))
+        # Activation is the publication boundary: only after the version's
+        # vectors are confirmed do both the immutable build record and logical
+        # document become queryable. Never copy the intermediate INDEXING
+        # status into the serving row.
+        snapshot.status = DocumentStatus.INDEXED.value
+        snapshot.error = None
+        document.status = DocumentStatus.INDEXED.value
+        document.version = version
+        document.active_version = version
+        document.pending_version = None
+        await self._bump_tenant_corpus_version(document.tenant_id or "default")
+        await self.session.flush()
+        await self.session.refresh(document)
+        return _to_dto(document)
+
+    async def _bump_tenant_corpus_version(self, tenant_id: str) -> None:
+        values = {"id": str(uuid4()), "tenant_id": tenant_id, "corpus_version": 1}
+        dialect_name = self.session.bind.dialect.name if self.session.bind is not None else ""
+        if dialect_name == "mysql":
+            mysql_stmt = mysql_insert(TenantCorpusVersionModel).values(**values)
+            mysql_stmt = mysql_stmt.on_duplicate_key_update(
+                corpus_version=TenantCorpusVersionModel.corpus_version + 1,
+                updated_at=func.now(),
+            )
+            await self.session.execute(mysql_stmt)
+            return
+        if dialect_name == "sqlite":
+            sqlite_stmt = sqlite_insert(TenantCorpusVersionModel).values(**values)
+            sqlite_stmt = sqlite_stmt.on_conflict_do_update(
+                index_elements=[TenantCorpusVersionModel.tenant_id],
+                set_={
+                    "corpus_version": TenantCorpusVersionModel.corpus_version + 1,
+                    "updated_at": func.now(),
+                },
+            )
+            await self.session.execute(sqlite_stmt)
+            return
+
+        result = await self.session.execute(
+            update(TenantCorpusVersionModel)
+            .where(TenantCorpusVersionModel.tenant_id == tenant_id)
+            .values(corpus_version=TenantCorpusVersionModel.corpus_version + 1)
+        )
+        if (getattr(result, "rowcount", None) or 0) == 0:
+            self.session.add(TenantCorpusVersionModel(**values))
+
+    async def get_corpus_version(self, tenant_id: str) -> int:
+        """Return the tenant cache generation (zero before first activation)."""
+        result = await self.session.execute(
+            select(TenantCorpusVersionModel.corpus_version).where(
+                TenantCorpusVersionModel.tenant_id == tenant_id
+            )
+        )
+        return int(result.scalar_one_or_none() or 0)
+
+    async def get_tenant_corpus_version(self, tenant_id: str) -> int:
+        """Backward-compatible alias for :meth:`get_corpus_version`."""
+        return await self.get_corpus_version(tenant_id)
+
+    async def get_by_id(self, doc_id: str) -> DocumentDTO | None:
+        result = await self.session.execute(select(DocumentModel).where(DocumentModel.id == doc_id))
         model = result.scalar_one_or_none()
         return _to_dto(model) if model is not None else None
 
@@ -158,9 +491,7 @@ class DocumentRepository:
         ]
         if tenant_id is not None:
             clauses.append(DocumentModel.tenant_id == tenant_id)
-        result = await self.session.execute(
-            select(DocumentModel).where(*clauses).limit(1)
-        )
+        result = await self.session.execute(select(DocumentModel).where(*clauses).limit(1))
         model = result.scalar_one_or_none()
         return _to_dto(model) if model is not None else None
 
@@ -177,9 +508,7 @@ class DocumentRepository:
         result = await self.session.execute(stmt.offset(offset).limit(limit))
         return [_to_dto(m) for m in result.scalars().all()]
 
-    async def list_documents_by_ids(
-        self, doc_ids: list[str], *, tenant_id: str | None = None
-    ) -> list[DocumentDTO]:
+    async def list_documents_by_ids(self, doc_ids: list[str], *, tenant_id: str | None = None) -> list[DocumentDTO]:
         """Return documents matching the given ids (no ACL filtering here)."""
         if not doc_ids:
             return []
@@ -196,9 +525,7 @@ class DocumentRepository:
         from sqlalchemy import func
 
         stmt = (
-            select(func.count())
-            .select_from(DocumentModel)
-            .where(DocumentModel.status != DocumentStatus.DELETED.value)
+            select(func.count()).select_from(DocumentModel).where(DocumentModel.status != DocumentStatus.DELETED.value)
         )
         if tenant_id is not None:
             stmt = stmt.where(DocumentModel.tenant_id == tenant_id)
@@ -212,13 +539,9 @@ class DocumentRepository:
         mutation owned by the upload pipeline: it guards against illegal
         and stale transitions atomically.
         """
-        await self.session.execute(
-            update(DocumentModel).where(DocumentModel.id == doc_id).values(status=status)
-        )
+        await self.session.execute(update(DocumentModel).where(DocumentModel.id == doc_id).values(status=status))
 
-    async def update_status_transitioned(
-        self, doc_id: str, target: DocumentStatus
-    ) -> None:
+    async def update_status_transitioned(self, doc_id: str, target: DocumentStatus) -> None:
         """Atomically transition a document to ``target`` if allowed.
 
         Builds a conditional ``UPDATE ... WHERE status IN (<allowed prevs>)``
@@ -240,9 +563,7 @@ class DocumentRepository:
         if existing is None:
             raise DocumentNotFoundError(f"Document {doc_id} not found")
 
-        current_status = (
-            DocumentStatus(existing.status) if existing.status else DocumentStatus.UPLOADING
-        )
+        current_status = DocumentStatus(existing.status) if existing.status else DocumentStatus.UPLOADING
         if not is_document_transition_allowed(current_status, target):
             raise DocumentStatusError(
                 current=current_status.value,
@@ -264,11 +585,7 @@ class DocumentRepository:
         rowcount = getattr(result, "rowcount", None) or 0
         if rowcount == 0:
             refreshed = await self.get_by_id(doc_id)
-            actual = (
-                refreshed.status
-                if refreshed is not None
-                else current_status.value
-            )
+            actual = refreshed.status if refreshed is not None else current_status.value
             raise DocumentStatusError(current=str(actual), attempted=target.value)
 
     async def delete(self, doc_id: str) -> None:
@@ -299,9 +616,7 @@ class DocumentRepository:
         ACLs have no application DTO on the port surface (``list[Any]``), so
         the dict shape is the application->infrastructure contract for ACLs.
         """
-        await self.session.execute(
-            delete(DocumentACLModel).where(DocumentACLModel.document_id == doc_id)
-        )
+        await self.session.execute(delete(DocumentACLModel).where(DocumentACLModel.document_id == doc_id))
         models: list[DocumentACLModel] = []
         for entry in acl_entries:
             if isinstance(entry, DocumentACLModel):
@@ -321,9 +636,7 @@ class DocumentRepository:
         await self.session.flush()
 
     async def get_acl(self, doc_id: str) -> list[DocumentACLDTO]:
-        result = await self.session.execute(
-            select(DocumentACLModel).where(DocumentACLModel.document_id == doc_id)
-        )
+        result = await self.session.execute(select(DocumentACLModel).where(DocumentACLModel.document_id == doc_id))
         return [
             DocumentACLDTO(
                 id=str(item.id),
@@ -367,16 +680,10 @@ class DocumentRepository:
         statements: list[Any] = []
         if conditions:
             acl_stmt = select(DocumentACLModel.document_id).where(or_(*conditions))
-            document_scope = select(DocumentModel.id).where(
-                DocumentModel.status != DocumentStatus.DELETED.value
-            )
+            document_scope = select(DocumentModel.id).where(DocumentModel.status != DocumentStatus.DELETED.value)
             if tenant_id is not None:
-                document_scope = document_scope.where(
-                    DocumentModel.tenant_id == tenant_id
-                )
-            acl_stmt = acl_stmt.where(
-                DocumentACLModel.document_id.in_(document_scope)
-            )
+                document_scope = document_scope.where(DocumentModel.tenant_id == tenant_id)
+            acl_stmt = acl_stmt.where(DocumentACLModel.document_id.in_(document_scope))
             statements.append(acl_stmt)
         if include_public:
             public_stmt = select(DocumentModel.id).where(
@@ -402,9 +709,7 @@ class DocumentRepository:
     # ------------------------------------------------------------------
     async def get_by_id_with_acl(self, doc_id: str) -> DocumentModel | None:
         result = await self.session.execute(
-            select(DocumentModel)
-            .options(selectinload(DocumentModel.acl_entries))
-            .where(DocumentModel.id == doc_id)
+            select(DocumentModel).options(selectinload(DocumentModel.acl_entries)).where(DocumentModel.id == doc_id)
         )
         return result.scalar_one_or_none()
 
@@ -412,17 +717,40 @@ class DocumentRepository:
         self.session.add_all(chunks)
         await self.session.flush()
 
-    async def get_chunks(self, doc_id: str) -> list[DocumentChunkModel]:
+    async def get_chunks(
+        self,
+        doc_id: str,
+        document_version: int | None = None,
+    ) -> list[DocumentChunkModel]:
+        """Return chunks for one build, defaulting to pending then active."""
+        if document_version is None:
+            version_result = await self.session.execute(
+                select(DocumentModel.pending_version, DocumentModel.active_version).where(
+                    DocumentModel.id == doc_id
+                )
+            )
+            versions = version_result.one_or_none()
+            if versions is None:
+                return []
+            document_version = versions.pending_version or versions.active_version
+        return await self.get_chunks_for_version(doc_id, int(document_version))
+
+    async def get_chunks_for_version(
+        self,
+        doc_id: str,
+        document_version: int,
+    ) -> list[DocumentChunkModel]:
         result = await self.session.execute(
             select(DocumentChunkModel)
-            .where(DocumentChunkModel.document_id == doc_id)
+            .where(
+                DocumentChunkModel.document_id == doc_id,
+                DocumentChunkModel.document_version == document_version,
+            )
             .order_by(DocumentChunkModel.chunk_index)
         )
         return list(result.scalars().all())
 
-    async def list_documents_with_chunks_for_bm25(
-        self, document_ids: list[str] | None
-    ) -> list[DocumentModel]:
+    async def list_documents_with_chunks_for_bm25(self, document_ids: list[str] | None) -> list[DocumentModel]:
         """Load documents (with chunks + ACL) for the in-process BM25 corpus.
 
         This is the BM25 leg of hybrid retrieval: the chunk *text* lives in
@@ -474,27 +802,33 @@ class DocumentRepository:
         """
         from sqlalchemy import func
 
-        count_row = (
-            await self.session.execute(select(func.count(DocumentChunkModel.id)))
-        ).one()
-        max_row = (
-            await self.session.execute(select(func.max(DocumentModel.updated_at)))
-        ).one()
-        return int(count_row[0] or 0), (
-            max_row[0].isoformat() if max_row[0] is not None else ""
-        )
+        count_row = (await self.session.execute(select(func.count(DocumentChunkModel.id)))).one()
+        max_row = (await self.session.execute(select(func.max(DocumentModel.updated_at)))).one()
+        return int(count_row[0] or 0), (max_row[0].isoformat() if max_row[0] is not None else "")
 
-    async def delete_chunks(self, doc_id: str) -> None:
+    async def delete_chunks(self, doc_id: str, document_version: int | None = None) -> None:
+        """Delete one build's chunks; legacy calls target pending then active."""
+        if document_version is None:
+            version_result = await self.session.execute(
+                select(DocumentModel.pending_version, DocumentModel.active_version).where(
+                    DocumentModel.id == doc_id
+                )
+            )
+            versions = version_result.one_or_none()
+            if versions is None:
+                return
+            document_version = versions.pending_version or versions.active_version
         await self.session.execute(
-            delete(DocumentChunkModel).where(DocumentChunkModel.document_id == doc_id)
+            delete(DocumentChunkModel).where(
+                DocumentChunkModel.document_id == doc_id,
+                DocumentChunkModel.document_version == document_version,
+            )
         )
 
     async def get_chunks_by_ids(self, chunk_ids: list[str]) -> list[DocumentChunkModel]:
         if not chunk_ids:
             return []
-        result = await self.session.execute(
-            select(DocumentChunkModel).where(DocumentChunkModel.id.in_(chunk_ids))
-        )
+        result = await self.session.execute(select(DocumentChunkModel).where(DocumentChunkModel.id.in_(chunk_ids)))
         chunks = list(result.scalars().all())
         order = {chunk_id: idx for idx, chunk_id in enumerate(chunk_ids)}
         return sorted(chunks, key=lambda chunk: order.get(str(chunk.id), len(order)))

@@ -12,9 +12,11 @@ from langgraph.types import Command, Send
 from copilot.agent.tools import register_builtin_tools
 from copilot.agent.tools.base import ToolResult
 from copilot.agent.tools.registry import ToolRegistry
+from copilot.multi_agent.capabilities import OPS_TOOL_NAMES, PLANNER_CAPABILITIES
 from copilot.multi_agent.engine import MultiAgentEngine
 from copilot.multi_agent.experts.analyst import AnalystAgent
 from copilot.multi_agent.experts.ops import OpsAgent
+from copilot.multi_agent.experts.quality import QualityGovernanceAgent
 from copilot.multi_agent.experts.research import ResearchAgent
 from copilot.multi_agent.experts.reviewer import ReviewerAgent
 from copilot.multi_agent.orchestrator import build_multi_agent_graph
@@ -22,6 +24,7 @@ from copilot.multi_agent.router import ComplexityRouter
 from copilot.multi_agent.state import MultiAgentState
 from copilot.multi_agent.supervisor import SupervisorNode
 from copilot.rag.engines.base import RAGResult
+from copilot.rag.nodes.intent_analysis import IntentAnalysisNode
 
 
 def _state() -> dict:
@@ -102,10 +105,25 @@ async def test_research_uses_isolated_checkpoint_session_and_exposes_diagnostics
         tenant_id="tenant-1",
         acl_fingerprint="acl-v1",
         security_context_snapshot={"tenant_id": "tenant-1", "role_ids": ["employee"]},
+        _forced_intent="knowledge",
     )
     result = command.update["agent_outputs"][-1]["result"]
     assert result["faithfulness_score"] == 0.93
     assert result["verification"]["verdict"] == "pass"
+    assert result["claims"] == [
+        {"text": "按制度提交申请 [1]", "citation_indices": [1]}
+    ]
+
+
+async def test_research_forced_intent_cannot_enter_action_executor() -> None:
+    result = await IntentAnalysisNode()(
+        {
+            "question": "修改这份文档的权限",
+            "metadata": {"forced_intent": "knowledge"},
+        }
+    )
+
+    assert result["intent"] == "knowledge"
 
 
 async def test_reviewer_reuses_research_score_without_duplicate_check() -> None:
@@ -207,14 +225,14 @@ async def test_ops_uses_user_message_and_executes_selected_tool() -> None:
     assert command.update["handoff_count"] == 1
 
 
-async def test_analyst_uses_user_message_and_tenant_scoped_gap_stats() -> None:
+async def test_quality_uses_user_message_and_tenant_scoped_gap_stats() -> None:
     state = _state()
     state["plan"]["steps"][0] = {
-        "agent": "analyst",
+        "agent": "quality",
         "task": "统计当前知识缺口",
         "depends_on": [],
     }
-    agent = AnalystAgent()
+    agent = QualityGovernanceAgent()
     agent.llm = MagicMock()
     agent.llm.ainvoke = AsyncMock(return_value=AIMessage(content="gap_stats"))
     session = MagicMock()
@@ -226,11 +244,11 @@ async def test_analyst_uses_user_message_and_tenant_scoped_gap_stats() -> None:
 
     with (
         patch(
-            "copilot.multi_agent.experts.analyst.async_session_factory",
+            "copilot.multi_agent.experts.quality.async_session_factory",
             return_value=session_context,
         ),
         patch(
-            "copilot.multi_agent.experts.analyst.KnowledgeGapService",
+            "copilot.multi_agent.experts.quality.KnowledgeGapService",
             return_value=gap_service,
         ),
     ):
@@ -239,7 +257,13 @@ async def test_analyst_uses_user_message_and_tenant_scoped_gap_stats() -> None:
     messages = agent.llm.ainvoke.await_args.args[0]
     assert any(isinstance(message, HumanMessage) for message in messages)
     gap_service.get_statistics.assert_awaited_once_with("tenant-1")
-    assert command.update["agent_outputs"][0]["success"] is True
+    output = command.update["agent_outputs"][0]
+    assert output["success"] is True
+    assert output["agent"] == "quality"
+
+
+def test_analyst_name_remains_a_compatibility_alias() -> None:
+    assert issubclass(AnalystAgent, QualityGovernanceAgent)
 
 
 async def test_capability_router_keeps_single_operations_out_of_fast_rag() -> None:
@@ -260,7 +284,7 @@ async def test_capability_router_rule_fallback_routes_analysis() -> None:
 
     routed = await router({"question": "统计知识缺口", "metadata": {}})
 
-    assert routed["metadata"]["entry_route"] == "analyst"
+    assert routed["metadata"]["entry_route"] == "quality"
 
 
 async def test_engine_preseeds_single_expert_plan() -> None:
@@ -313,17 +337,17 @@ async def test_supervisor_parallel_group_runs_concurrently() -> None:
     graph = StateGraph(MultiAgentState)
     graph.add_node("supervisor", supervisor)
     graph.add_node("research", fake_expert)
-    graph.add_node("analyst", fake_expert)
+    graph.add_node("quality", fake_expert)
     graph.set_entry_point("supervisor")
     graph.add_edge("supervisor", END)
     graph.add_edge("research", "supervisor")
-    graph.add_edge("analyst", "supervisor")
+    graph.add_edge("quality", "supervisor")
     compiled = graph.compile()
     state = _state()
     state["plan"] = {
         "steps": [
             {"agent": "research", "task": "检索", "depends_on": []},
-            {"agent": "analyst", "task": "统计", "depends_on": []},
+            {"agent": "quality", "task": "统计", "depends_on": []},
         ],
         "parallel_groups": [[0, 1]],
         "needs_human_approval": False,
@@ -341,7 +365,7 @@ async def test_parallel_dispatch_uses_send_packets() -> None:
     state["plan"] = {
         "steps": [
             {"agent": "research", "task": "检索", "depends_on": []},
-            {"agent": "analyst", "task": "统计", "depends_on": []},
+            {"agent": "quality", "task": "统计", "depends_on": []},
         ],
         "parallel_groups": [[0, 1]],
         "needs_human_approval": False,
@@ -352,3 +376,54 @@ async def test_parallel_dispatch_uses_send_packets() -> None:
     assert isinstance(command, Command)
     assert len(command.goto) == 2
     assert all(isinstance(packet, Send) for packet in command.goto)
+
+
+def test_capability_catalog_separates_ops_from_quality_tools() -> None:
+    assert set(PLANNER_CAPABILITIES) == {"research", "ops", "quality", "reviewer"}
+    assert "run_evaluation" not in OPS_TOOL_NAMES
+    assert "list_knowledge_gaps" not in OPS_TOOL_NAMES
+
+
+async def test_ops_rejects_tool_outside_capability_allowlist() -> None:
+    state = _state()
+    state["plan"]["steps"][0] = {
+        "agent": "ops",
+        "task": "运行一次评测",
+        "depends_on": [],
+    }
+    agent = OpsAgent()
+    agent.llm = MagicMock()
+    agent.llm.ainvoke = AsyncMock(
+        return_value=AIMessage(
+            content='{"tool_name":"run_evaluation","parameters":{}}'
+        )
+    )
+    agent.executor.execute = AsyncMock()
+
+    command = await agent(state)
+
+    output = command.update["agent_outputs"][0]
+    assert output["success"] is False
+    assert output["result"]["error"] == "capability_boundary_violation"
+    agent.executor.execute.assert_not_awaited()
+
+
+def test_supervisor_keeps_llm_selected_reviewer_and_enforces_research_dependency() -> None:
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"检索制度","depends_on":[]},
+            {"agent":"analyst","task":"统计缺口","depends_on":[]},
+            {"agent":"reviewer","task":"核查制度结论","depends_on":[]}
+          ],
+          "parallel_groups":[[0,1],[2]],
+          "needs_human_approval":false
+        }"""
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == [
+        "research",
+        "quality",
+        "reviewer",
+    ]
+    assert plan["steps"][2]["depends_on"] == [0]

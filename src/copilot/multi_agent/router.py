@@ -7,13 +7,14 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
+from copilot.multi_agent.capabilities import canonical_agent_name
 
 ROUTE_PROMPT = """判断用户请求应该进入哪条执行路径。只返回一个词：
-rag_fast / ops / analyst / multi_agent。
+rag_fast / ops / quality / multi_agent。
 
 - rag_fast：单一知识问答、闲聊或澄清
 - ops：单一知识库操作，例如列文档、查文档详情、上传文档、修改权限、解决知识缺口
-- analyst：单一评测、指标统计或知识缺口分析
+- quality：单一评测、指标统计或知识缺口分析
 - multi_agent：需要多个角色、多步骤协作，或操作后还要验证/分析结果
 
 不要把单一操作或单一统计任务分到 rag_fast。
@@ -32,7 +33,7 @@ _OPS_WORDS = (
     "权限改",
     "解决知识缺口",
 )
-_ANALYST_WORDS = (
+_QUALITY_WORDS = (
     "统计知识缺口",
     "知识缺口统计",
     "运行评测",
@@ -58,8 +59,8 @@ def classify_route_by_rule(question: str) -> str:
     normalized = " ".join(question.lower().split())
     if any(word in normalized for word in _MULTI_STEP_WORDS):
         return "multi_agent"
-    if any(word in normalized for word in _ANALYST_WORDS):
-        return "analyst"
+    if any(word in normalized for word in _QUALITY_WORDS):
+        return "quality"
     if any(word in normalized for word in _OPS_WORDS):
         return "ops"
     return "rag_fast"
@@ -81,9 +82,9 @@ class ComplexityRouter:
                 ]
             )
             verdict = extract_text(resp).strip().lower()
-            route = verdict if verdict in {"rag_fast", "ops", "analyst", "multi_agent"} else (
-                classify_route_by_rule(question)
-            )
+            route = canonical_agent_name(verdict)
+            if route not in {"rag_fast", "ops", "quality", "multi_agent"}:
+                route = classify_route_by_rule(question)
         except Exception:
             route = classify_route_by_rule(question)
 
@@ -98,9 +99,9 @@ class ComplexityRouter:
         }
 
 
-def route_by_complexity(state: dict) -> str:
+def route_by_complexity(state: dict[str, Any]) -> str:
     metadata = state.get("metadata", {})
     route = metadata.get("entry_route")
-    if route in {"ops", "analyst", "multi_agent"}:
+    if canonical_agent_name(str(route)) in {"ops", "quality", "multi_agent"}:
         return "multi_agent"
     return "multi_agent" if metadata.get("complexity") == "complex" else "rag_fast"

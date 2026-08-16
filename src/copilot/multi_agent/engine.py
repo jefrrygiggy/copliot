@@ -12,6 +12,7 @@ from langgraph.types import Command
 
 from copilot.infrastructure.langchain.llm import extract_text
 from copilot.multi_agent import orchestrator as agent_orchestrator
+from copilot.multi_agent.capabilities import canonical_agent_name
 from copilot.multi_agent.router import ComplexityRouter
 from copilot.rag.engines.base import RAGResult, RAGStreamEvent
 from copilot.rag.security import mask_sensitive
@@ -75,8 +76,9 @@ class MultiAgentEngine:
     def _entry_route(metadata: dict[str, Any]) -> str:
         """Read the capability route while accepting legacy router results."""
         route = metadata.get("entry_route")
-        if route in {"rag_fast", "ops", "analyst", "multi_agent"}:
-            return str(route)
+        canonical = canonical_agent_name(str(route))
+        if canonical in {"rag_fast", "ops", "quality", "multi_agent"}:
+            return canonical
         return "multi_agent" if metadata.get("complexity") == "complex" else "rag_fast"
 
     async def query(
@@ -88,12 +90,13 @@ class MultiAgentEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
         _callbacks: list[AsyncCallbackHandler] | None = None,
     ) -> RAGResult:
         # 1. 复杂度判定
-        route_state = {"question": question, "metadata": {}}
+        route_state: dict[str, Any] = {"question": question, "metadata": {}}
         route_state = await self.router(route_state)
         entry_route = self._entry_route(route_state["metadata"])
 
@@ -106,6 +109,7 @@ class MultiAgentEngine:
                 strategy_name=strategy_name,
                 tenant_id=tenant_id,
                 acl_fingerprint=acl_fingerprint,
+                corpus_version=corpus_version,
                 security_context_snapshot=security_context_snapshot,
                 latency_budget=latency_budget,
             )
@@ -118,7 +122,7 @@ class MultiAgentEngine:
             acl_fingerprint=acl_fingerprint,
             security_context_snapshot=security_context_snapshot,
             callbacks=_callbacks,
-            entry_agent=entry_route if entry_route in {"ops", "analyst"} else None,
+            entry_agent=entry_route if entry_route in {"ops", "quality"} else None,
         )
 
     async def _query_multi_agent(
@@ -135,7 +139,8 @@ class MultiAgentEngine:
     ) -> RAGResult:
         """Execute a request that has already been classified as complex."""
         initial_plan = None
-        if entry_agent in {"ops", "analyst"}:
+        entry_agent = canonical_agent_name(entry_agent or "") or None
+        if entry_agent in {"ops", "quality"}:
             initial_plan = {
                 "steps": [
                     {
@@ -218,6 +223,7 @@ class MultiAgentEngine:
         strategy_name: str | None,
         tenant_id: str,
         acl_fingerprint: str,
+        corpus_version: str | None,
         security_context_snapshot: dict[str, Any] | None,
         latency_budget: str,
     ) -> RAGResult:
@@ -230,6 +236,7 @@ class MultiAgentEngine:
             strategy_name=strategy_name,
             tenant_id=tenant_id,
             acl_fingerprint=acl_fingerprint,
+            corpus_version=corpus_version,
             security_context_snapshot=security_context_snapshot,
             latency_budget=latency_budget,
         )
@@ -243,6 +250,7 @@ class MultiAgentEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> AsyncIterator[RAGStreamEvent]:
@@ -270,6 +278,7 @@ class MultiAgentEngine:
                 strategy_name=strategy_name,
                 tenant_id=tenant_id,
                 acl_fingerprint=acl_fingerprint,
+                corpus_version=corpus_version,
                 security_context_snapshot=security_context_snapshot,
                 latency_budget=latency_budget,
             ):
@@ -288,7 +297,7 @@ class MultiAgentEngine:
                 acl_fingerprint=acl_fingerprint,
                 security_context_snapshot=security_context_snapshot,
                 callbacks=[handler],
-                entry_agent=entry_route if entry_route in {"ops", "analyst"} else None,
+                entry_agent=entry_route if entry_route in {"ops", "quality"} else None,
             )
         )
         try:

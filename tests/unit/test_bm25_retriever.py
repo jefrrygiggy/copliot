@@ -37,11 +37,19 @@ class _ACL:
 
 
 class _Chunk:
-    def __init__(self, chunk_id: str, chunk_text: str, chunk_index: int, chunk_hash: str) -> None:
+    def __init__(
+        self,
+        chunk_id: str,
+        chunk_text: str,
+        chunk_index: int,
+        chunk_hash: str,
+        document_version: int = 1,
+    ) -> None:
         self.id = chunk_id
         self.chunk_text = chunk_text
         self.chunk_index = chunk_index
         self.chunk_hash = chunk_hash
+        self.document_version = document_version
 
 
 class _Document:
@@ -52,12 +60,14 @@ class _Document:
         filename: str,
         chunks: list[_Chunk],
         acl_entries: list[_ACL] | None = None,
+        status: str = "INDEXED",
     ) -> None:
         self.id = doc_id
         self.title = title
         self.filename = filename
         self.chunks = chunks
         self.acl_entries = acl_entries or []
+        self.status = status
 
 
 def _node(node_id: str, text: str) -> TextNode:
@@ -197,6 +207,52 @@ class TestBm25ScoreTopk:
 
 
 class TestBm25Aretrieve:
+    async def test_pending_document_is_excluded_from_corpus(self, repo_mock) -> None:
+        doc = _Document(
+            "doc-pending",
+            title="T",
+            filename="f.txt",
+            chunks=[_Chunk("pending", "机器学习待发布内容", 0, "h1")],
+            status="PARSED",
+        )
+        repo_mock.list_documents_with_chunks_for_bm25.return_value = [doc]
+
+        out = await bm25_aretrieve(
+            "机器学习",
+            top_k=10,
+            accessible_document_ids=None,
+            active_document_versions={"doc-pending": 1},
+        )
+
+        assert out == []
+
+    async def test_corpus_contains_only_active_version_chunks(self, repo_mock) -> None:
+        doc = _Document(
+            "doc-1",
+            title="T",
+            filename="f.txt",
+            chunks=[
+                _Chunk("active", "机器学习基础知识", 0, "h1", 2),
+                _Chunk("old", "机器学习旧版内容", 0, "h0", 1),
+                _Chunk("pending", "机器学习待发布内容", 0, "h3", 3),
+                _Chunk("n1", "天气晴朗", 1, "n1", 2),
+                _Chunk("n2", "美食烹饪", 2, "n2", 2),
+                _Chunk("n3", "旅游攻略", 3, "n3", 2),
+                _Chunk("n4", "你好世界", 4, "n4", 2),
+            ],
+        )
+        repo_mock.list_documents_with_chunks_for_bm25.return_value = [doc]
+
+        out = await bm25_aretrieve(
+            "机器学习",
+            top_k=10,
+            accessible_document_ids=None,
+            active_document_versions={"doc-1": 2},
+        )
+
+        assert [n.node.id_ for n in out] == ["active"]
+        assert out[0].node.metadata["document_version"] == 2
+
     async def test_returns_ranked_nodes_for_matching_corpus(self, repo_mock) -> None:
         # 5-chunk corpus, 1 matching: query term in 1/5 chunks -> positive idf.
         doc = _Document(

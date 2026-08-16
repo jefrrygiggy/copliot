@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
+from uuid import uuid4
 
 from copilot.application.ports import (
     KnowledgeGapRecorderPort,
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 def _default_engine_factory() -> RagEnginePort:
     from copilot.rag.engines import get_rag_engine
 
-    return get_rag_engine()
+    return cast("RagEnginePort", get_rag_engine())
 
 
 class RAGApplicationService:
@@ -59,6 +60,24 @@ class RAGApplicationService:
             "tenant_id": ctx.tenant_id,
             "acl_fingerprint": ctx.acl_fingerprint(),
         }
+        # The counter is advanced in the same DB transaction that activates a
+        # newly indexed document version.  Supplying it to the engine makes
+        # old RAG cache entries unreachable without an expensive key scan.
+        corpus_version_getter = getattr(
+            self._uow.document_repo, "get_corpus_version", None
+        )
+        if callable(corpus_version_getter):
+            try:
+                corpus_version = await corpus_version_getter(ctx.tenant_id)
+            except Exception:
+                # Fail closed for cache freshness: a one-shot generation forces
+                # a miss (and makes the resulting write unreachable) while the
+                # underlying RAG query remains available.
+                logger.warning("tenant corpus version lookup failed", exc_info=True)
+                engine_kwargs["corpus_version"] = f"unavailable-{uuid4()}"
+            else:
+                if isinstance(corpus_version, (int, str)):
+                    engine_kwargs["corpus_version"] = str(corpus_version)
         if latency_budget != "normal":
             engine_kwargs["latency_budget"] = latency_budget
         result = await self._engine_factory().query(

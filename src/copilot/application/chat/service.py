@@ -19,6 +19,7 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
+from uuid import uuid4
 
 from copilot.application.chat.dto import ChatMessageDTO, ChatSessionDTO
 from copilot.application.ports import (
@@ -159,6 +160,25 @@ class ChatService:
         self._gap_recorder = gap_recorder
         self._gap_counter = gap_counter
         self._approval_request_recorder = approval_request_recorder
+
+    async def _tenant_corpus_version(self, tenant_id: str) -> str | None:
+        """Resolve the transactional cache generation when the UoW supports it."""
+        try:
+            repo = self._uow.document_repo
+            getter = getattr(repo, "get_corpus_version", None)
+        except (AttributeError, RuntimeError):
+            return None
+        if not callable(getter):
+            return None
+        try:
+            value = await getter(tenant_id)
+        except Exception:
+            logger.warning("tenant corpus version lookup failed", exc_info=True)
+            # A unique generation is a safe cache bypass during a DB/version
+            # lookup outage: the answer is still produced, but no stale entry
+            # can be read and the one-shot write will never be reused.
+            return f"unavailable-{uuid4()}"
+        return str(value) if isinstance(value, (int, str)) else None
 
     @staticmethod
     def _as_uow(uow_or_session: Any) -> UnitOfWork:
@@ -319,6 +339,11 @@ class ChatService:
                         "is_admin": security_context.is_admin,
                     },
                 }
+                corpus_version = await self._tenant_corpus_version(
+                    security_context.tenant_id
+                )
+                if corpus_version is not None:
+                    security_kwargs["corpus_version"] = corpus_version
             if latency_budget != "normal":
                 security_kwargs["latency_budget"] = latency_budget
             rag_result = await wait_for(
@@ -487,6 +512,11 @@ class ChatService:
                         "is_admin": security_context.is_admin,
                     },
                 }
+                corpus_version = await self._tenant_corpus_version(
+                    security_context.tenant_id
+                )
+                if corpus_version is not None:
+                    security_kwargs["corpus_version"] = corpus_version
             if latency_budget != "normal":
                 security_kwargs["latency_budget"] = latency_budget
 

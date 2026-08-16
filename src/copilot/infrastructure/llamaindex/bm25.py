@@ -42,6 +42,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from llama_index.core.schema import NodeWithScore
@@ -100,6 +101,8 @@ async def bm25_aretrieve(
     query: str,
     top_k: int,
     accessible_document_ids: list[str] | None,
+    *,
+    active_document_versions: Mapping[str, int] | None = None,
 ) -> list[NodeWithScore]:
     """BM25 retrieval over the DB-sourced chunk corpus. Returns ranked nodes.
 
@@ -139,7 +142,8 @@ async def bm25_aretrieve(
         async with async_session_factory() as session:
             repo = DocumentRepository(session)
             chunk_count, max_doc_updated = await repo.get_corpus_fingerprint()
-        cache_key = (acl_fp, chunk_count, max_doc_updated)
+        version_fp = tuple(sorted((active_document_versions or {}).items()))
+        cache_key = (acl_fp, version_fp, chunk_count, max_doc_updated)
 
         # Hold the lock across the miss path (load + fit) so concurrent callers
         # for the same key share one fit rather than racing to rebuild. Hits
@@ -157,9 +161,36 @@ async def bm25_aretrieve(
                     )
                 nodes: list = []
                 for doc in documents:
-                    if not doc.chunks:
+                    if (
+                        getattr(doc, "status", "INDEXED") not in {"INDEXED", "READY"}
+                        or not doc.chunks
+                    ):
                         continue
-                    nodes.extend(build_text_nodes(doc.chunks, doc, {}))
+                    doc_id = str(doc.id)
+                    active_version = (
+                        active_document_versions.get(doc_id)
+                        if active_document_versions is not None
+                        else getattr(doc, "active_version", None)
+                    )
+                    # Under versioned persistence, NULL means the document has
+                    # not been activated. Legacy rows/fixtures without either
+                    # version attribute retain the old corpus behaviour.
+                    versioned = (
+                        active_document_versions is not None
+                        or hasattr(doc, "active_version")
+                    )
+                    if versioned and active_version is None:
+                        continue
+                    active_chunks = [
+                        chunk
+                        for chunk in doc.chunks
+                        if (
+                            not versioned
+                            or int(getattr(chunk, "document_version", active_version))
+                            == int(active_version)
+                        )
+                    ]
+                    nodes.extend(build_text_nodes(active_chunks, doc, {}))
                 if not nodes:
                     # Empty corpus (no accessible docs indexed yet). Nothing to
                     # fit (BM25Okapi([]) is degenerate); return [] and let the

@@ -1,5 +1,6 @@
 """Unit tests for LLMJudge."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -51,6 +52,30 @@ class TestLLMJudge:
             assert 0.0 <= result[judge_name].score <= 1.0
 
     @pytest.mark.asyncio
+    async def test_judge_all_runs_independent_dimensions_concurrently(self, judge):
+        active = 0
+        max_active = 0
+
+        async def dimension(*args, **kwargs):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return JudgeResult(0.8, "ok")
+
+        with (
+            patch.object(judge, "_judge_faithfulness", dimension),
+            patch.object(judge, "_judge_answer_relevancy", dimension),
+            patch.object(judge, "_judge_completeness", dimension),
+            patch.object(judge, "_judge_context_precision", dimension),
+        ):
+            result = await judge.judge_all("question", "answer", "truth", [])
+
+        assert max_active == 4
+        assert len(result) == 4
+
+    @pytest.mark.asyncio
     async def test_judge_returns_flat_dict(self, judge):
         """Test that judge() returns a flat dict with scores only."""
         mock_response = AsyncMock()
@@ -80,18 +105,14 @@ class TestLLMJudge:
     @pytest.mark.asyncio
     async def test_judge_faithfulness_empty_answer(self, judge):
         """Test faithfulness judge with empty answer."""
-        result = await judge._judge_faithfulness(
-            question="Test?", answer="", context="Some context"
-        )
+        result = await judge._judge_faithfulness(question="Test?", answer="", context="Some context")
         assert result.score == 0.0
         assert "Empty answer" in result.reasoning
 
     @pytest.mark.asyncio
     async def test_judge_faithfulness_empty_context(self, judge):
         """Test faithfulness judge with empty context."""
-        result = await judge._judge_faithfulness(
-            question="Test?", answer="Some answer", context=""
-        )
+        result = await judge._judge_faithfulness(question="Test?", answer="Some answer", context="")
         assert result.score == 0.0
         assert "No context" in result.reasoning
 
@@ -105,17 +126,13 @@ class TestLLMJudge:
     @pytest.mark.asyncio
     async def test_judge_completeness_empty_answer(self, judge):
         """Test completeness judge with empty answer."""
-        result = await judge._judge_completeness(
-            question="Test?", answer="", ground_truth="Expected answer"
-        )
+        result = await judge._judge_completeness(question="Test?", answer="", ground_truth="Expected answer")
         assert result.score == 0.0
 
     @pytest.mark.asyncio
     async def test_judge_completeness_empty_ground_truth(self, judge):
         """Test completeness judge with no ground truth."""
-        result = await judge._judge_completeness(
-            question="Test?", answer="Some answer", ground_truth=""
-        )
+        result = await judge._judge_completeness(question="Test?", answer="Some answer", ground_truth="")
         assert result.score == 1.0
         assert "No ground truth" in result.reasoning
 
@@ -134,9 +151,7 @@ class TestLLMJudge:
             mock_instance.ainvoke = AsyncMock(side_effect=Exception("API error"))
             mock_llm.return_value = mock_instance
 
-            result = await judge._judge_faithfulness(
-                question="Test?", answer="Answer", context="Context"
-            )
+            result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 0.0
         assert "failed" in result.reasoning.lower()
@@ -152,9 +167,7 @@ class TestLLMJudge:
             mock_instance.ainvoke = AsyncMock(return_value=mock_response)
             mock_llm.return_value = mock_instance
 
-            result = await judge._judge_faithfulness(
-                question="Test?", answer="Answer", context="Context"
-            )
+            result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 0.0
 
@@ -169,9 +182,7 @@ class TestLLMJudge:
             mock_instance.ainvoke = AsyncMock(return_value=mock_response)
             mock_llm.return_value = mock_instance
 
-            result = await judge._judge_faithfulness(
-                question="Test?", answer="Answer", context="Context"
-            )
+            result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 1.0
 
@@ -186,9 +197,7 @@ class TestLLMJudge:
             mock_instance.ainvoke = AsyncMock(return_value=mock_response)
             mock_llm.return_value = mock_instance
 
-            result = await judge._judge_faithfulness(
-                question="Test?", answer="Answer", context="Context"
-            )
+            result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 0.0
 

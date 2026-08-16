@@ -8,10 +8,10 @@ Designed to be invoked once per strategy by the Workflow orchestrator
 (``.claude/workflows/quant_eval.wf.cjs``), but also runnable standalone::
 
     uv run python scripts/quant_eval.py \
-        --strategy high_accuracy \
+        --strategy deep_research \
         --categories hr,finance \
         --concurrency 4 \
-        --out runs/20260707/high_accuracy.json
+        --out runs/20260707/deep_research.json
 
 Why direct engine access (not HTTP): the LangGraph engine's ``RAGResult``
 carries ``sources[].content``, ``metadata.verification`` and
@@ -46,6 +46,12 @@ from uuid import UUID, uuid4
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+from copilot.application.evaluation.chunk_metrics import (
+    evidence_mrr_at_k,
+    evidence_precision_at_k,
+    evidence_recall_at_k,
+    evidence_text_coverage_at_k,
+)
 from copilot.application.evaluation.metrics import (
     aggregate_slice,
     dedupe_doc_keys,
@@ -72,10 +78,13 @@ ALL_STRATEGIES = list(STRATEGY_MAP.keys())
 # ---------------------------------------------------------------------------
 
 
-def load_dataset(categories: list[str] | None) -> list[dict]:
+def load_dataset(
+    categories: list[str] | None,
+    dataset_path: Path = GOLDEN_DATASET,
+) -> list[dict]:
     """Load golden cases, optionally filtered by category."""
     cases: list[dict] = []
-    with GOLDEN_DATASET.open(encoding="utf-8") as f:
+    with dataset_path.open(encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -154,25 +163,31 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
     token_usage = metadata.get("token_usage") or {}
     expected_keywords = case.get("expected_keywords") or []
     expected_documents = case.get("expected_documents") or []
+    expected_evidence = case.get("expected_evidence") or []
 
     # Doc-level IR metrics (BC-015): collapse the retrieved chunk ranking to
     # an ordered list of unique document keys (filename stem, first-seen rank),
     # then score recall/precision/MRR/NDCG @5 against the ground truth. Empty
     # expected_documents (out-of-scope / clarification) -> all metrics 0, and
     # aggregate_slice excludes them from the slice mean.
-    retrieved_doc_keys = dedupe_doc_keys(
-        doc_key_from_filename(s.get("filename", "")) for s in sources
-    )
+    retrieved_doc_keys = dedupe_doc_keys(doc_key_from_filename(s.get("filename", "")) for s in sources)
     ir_metrics = {
         "recall_at_5": round(recall_at_k(retrieved_doc_keys, expected_documents, 5), 3),
         "precision_at_5": round(precision_at_k(retrieved_doc_keys, expected_documents, 5), 3),
         "mrr_at_5": round(mrr_at_k(retrieved_doc_keys, expected_documents, 5), 3),
         "ndcg_at_5": round(ndcg_at_k(retrieved_doc_keys, expected_documents, 5), 3),
     }
+    evidence_metrics = {
+        "recall_at_5": round(evidence_recall_at_k(sources, expected_evidence, 5), 3),
+        "precision_at_5": round(evidence_precision_at_k(sources, expected_evidence, 5), 3),
+        "mrr_at_5": round(evidence_mrr_at_k(sources, expected_evidence, 5), 3),
+        "text_coverage_at_5": round(evidence_text_coverage_at_k(sources, expected_evidence, 5), 3),
+    }
 
     return {
         "id": case.get("id"),
         "category": case.get("category"),
+        "document_type": case.get("document_type", "md"),
         "difficulty": case.get("difficulty"),
         "question": question,
         "ground_truth": case.get("ground_truth", ""),
@@ -192,7 +207,9 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
             "citation_coverage": verification.get("citation_coverage", 0.0),
         },
         "expected_documents": expected_documents,
+        "expected_evidence": expected_evidence,
         "ir_metrics": ir_metrics,
+        "evidence_metrics": evidence_metrics,
         "keyword_recall": keyword_recall(answer, expected_keywords),
         "keyword_precision": keyword_precision(sources, expected_keywords),
         "retrieval_score_avg": retrieval_score_avg(sources),
@@ -206,6 +223,7 @@ def _mock_record(case: dict, strategy: str) -> dict:
     """Deterministic stand-in used by ``--dry-run`` to validate the pipeline."""
     truth = case.get("ground_truth", "")
     expected_documents = case.get("expected_documents") or []
+    expected_evidence = case.get("expected_evidence") or []
     # Mock pretends it retrieved the first ground-truth doc (if any) so the
     # IR-metrics path exercises a non-zero, sanity-checkable value.
     mock_filename = (expected_documents[0] if expected_documents else "mock_doc") + ".txt"
@@ -217,9 +235,16 @@ def _mock_record(case: dict, strategy: str) -> dict:
         "mrr_at_5": round(mrr_at_k(retrieved_doc_keys, expected_documents, 5), 3),
         "ndcg_at_5": round(ndcg_at_k(retrieved_doc_keys, expected_documents, 5), 3),
     }
+    evidence_metrics = {
+        "recall_at_5": round(evidence_recall_at_k(sources, expected_evidence, 5), 3),
+        "precision_at_5": round(evidence_precision_at_k(sources, expected_evidence, 5), 3),
+        "mrr_at_5": round(evidence_mrr_at_k(sources, expected_evidence, 5), 3),
+        "text_coverage_at_5": round(evidence_text_coverage_at_k(sources, expected_evidence, 5), 3),
+    }
     return {
         "id": case.get("id"),
         "category": case.get("category"),
+        "document_type": case.get("document_type", "md"),
         "difficulty": case.get("difficulty"),
         "question": case["question"],
         "ground_truth": truth,
@@ -235,7 +260,9 @@ def _mock_record(case: dict, strategy: str) -> dict:
             "citation_coverage": 0.8,
         },
         "expected_documents": expected_documents,
+        "expected_evidence": expected_evidence,
         "ir_metrics": ir_metrics,
+        "evidence_metrics": evidence_metrics,
         "keyword_recall": keyword_recall(truth, case.get("expected_keywords") or []),
         "keyword_precision": 1.0,
         "retrieval_score_avg": 0.9,
@@ -261,13 +288,22 @@ def _git_provenance() -> dict[str, str | bool]:
     import subprocess
 
     try:
-        sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=5, check=False,
-        ).stdout.strip() or "unknown"
+        sha = (
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout.strip()
+            or "unknown"
+        )
         status = subprocess.run(
             ["git", "status", "--porcelain"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         ).stdout.strip()
         return {"sha": sha, "dirty": bool(status)}
     except Exception:  # noqa: BLE001 - not a git repo / git missing
@@ -277,6 +313,7 @@ def _git_provenance() -> dict[str, str | bool]:
 def _experiment_metadata(
     strategy: str,
     cases: list[dict] | None = None,
+    dataset_path: Path = GOLDEN_DATASET,
 ) -> dict[str, object]:
     """Stamp the slice with the config + models that produced it.
 
@@ -301,8 +338,8 @@ def _experiment_metadata(
     except Exception:  # noqa: BLE001
         pass
 
-    selected_cases = load_dataset(None) if cases is None else cases
-    dataset_sha256 = hashlib.sha256(GOLDEN_DATASET.read_bytes()).hexdigest()
+    selected_cases = load_dataset(None, dataset_path) if cases is None else cases
+    dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
     strategy_config = STRATEGY_MAP[strategy]
     provider = (settings.LLM_PROVIDER or "anthropic").lower()
     llm_model = settings.ANTHROPIC_MODEL if provider == "anthropic" else settings.OPENAI_MODEL
@@ -312,7 +349,7 @@ def _experiment_metadata(
         "git_dirty": _git_provenance()["dirty"],
         "ran_at": datetime.now(UTC).isoformat(),
         "dataset": {
-            "path": GOLDEN_DATASET.as_posix(),
+            "path": dataset_path.as_posix(),
             "sha256": dataset_sha256,
             "case_count": len(selected_cases),
             "case_ids": [str(case.get("id", "")) for case in selected_cases],
@@ -330,8 +367,12 @@ def _experiment_metadata(
             "rerank_top_k": strategy_config.top_k_rerank,
             "max_chunks_per_document": strategy_config.max_chunks_per_document,
             # chunker defaults (application/document/chunker.py).
-            "chunk_size": 400,
-            "chunk_overlap": 60,
+            "chunk_strategy": settings.CHUNKING_STRATEGY,
+            "parent_max_tokens": settings.PARENT_CHUNK_SIZE,
+            "child_target_tokens": settings.CHILD_CHUNK_SIZE,
+            "child_hard_max_tokens": settings.CHILD_CHUNK_HARD_MAX,
+            "chunk_overlap_tokens": settings.CHILD_CHUNK_OVERLAP,
+            "chunk_tokenizer": settings.CHUNK_TOKENIZER,
         },
         "model_versions": {
             "llm_provider": provider,
@@ -359,8 +400,9 @@ async def run_slice(
     concurrency: int,
     user_id: str,
     dry_run: bool,
+    dataset_path: Path = GOLDEN_DATASET,
 ) -> dict:
-    cases = load_dataset(categories)
+    cases = load_dataset(categories, dataset_path)
     if not cases:
         logger.warning("no cases selected (categories=%s)", categories)
 
@@ -368,8 +410,8 @@ async def run_slice(
         records = [_mock_record(c, strategy) for c in cases]
     else:
         # Force the LangGraph engine: the multi_agent engine does not accept
-        # ``strategy_name`` and is a different routing path. The 6 strategies
-        # under test belong to the LangGraph orchestrator.
+        # ``strategy_name`` and is a different routing path. These three
+        # profiles belong to the LangGraph orchestrator.
         from copilot.rag.engines.langgraph_engine import LangGraphRAGEngine
 
         engine = LangGraphRAGEngine()
@@ -393,7 +435,7 @@ async def run_slice(
         # Provenance: which code + config + models produced this slice. A slice
         # is only comparable across runs if this is known (P1-4). The judge model
         # is recorded separately into judge_meta by quant_judge_run.py.
-        "experiment": _experiment_metadata(strategy, cases),
+        "experiment": _experiment_metadata(strategy, cases, dataset_path),
     }
 
 
@@ -413,6 +455,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run every strategy sequentially (lightweight fallback form).",
     )
     p.add_argument("--categories", default="", help="Comma-separated categories (default: all).")
+    p.add_argument(
+        "--dataset",
+        type=Path,
+        default=GOLDEN_DATASET,
+        help="JSONL dataset path; use chunking_dataset.jsonl for evidence-level regression.",
+    )
     p.add_argument("--concurrency", type=int, default=4, help="Per-strategy async concurrency.")
     p.add_argument("--out", help="Output JSON path (default: runs/<strategy>.json).")
     p.add_argument(
@@ -449,6 +497,7 @@ async def _async_main(args: argparse.Namespace) -> list[tuple[str, dict]]:
             concurrency=args.concurrency,
             user_id=user_id,
             dry_run=args.dry_run,
+            dataset_path=args.dataset,
         )
         out_spec = args.out or f"runs/{strategy}.json"
         # Allow {strategy} placeholder so --all-strategies writes one file each
@@ -458,7 +507,9 @@ async def _async_main(args: argparse.Namespace) -> list[tuple[str, dict]]:
         s = result["summary"]
         logger.info(
             "slice %s → %s  (count=%d, recall=%.2f, faith=%.2f, p95=%.0fms, total_tokens=%d)",
-            strategy, out_path, s.get("count", 0),
+            strategy,
+            out_path,
+            s.get("count", 0),
             s.get("retrieval", {}).get("keyword_recall", 0),
             s.get("generation", {}).get("faithfulness", 0),
             s.get("performance", {}).get("p95_ms", 0),

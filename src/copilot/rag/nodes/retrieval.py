@@ -269,7 +269,17 @@ async def _expand_parent_context(
     for doc in documents:
         parent_id = str(doc.get("parent_chunk_id") or "")
         parent = by_id.get(parent_id)
-        if parent is None or str(parent.document_id) != str(doc.get("document_id")):
+        child_version = doc.get("document_version")
+        parent_version = (
+            getattr(parent, "document_version", child_version)
+            if parent is not None
+            else None
+        )
+        if (
+            parent is None
+            or str(parent.document_id) != str(doc.get("document_id"))
+            or parent_version != child_version
+        ):
             context_key = str(doc.get("id", ""))
             candidate = doc
         else:

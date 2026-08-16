@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import patch
 
 from copilot.rag.engines.langgraph_engine import LangGraphRAGEngine
-from copilot.rag.orchestrator import HIGH_ACCURACY
+from copilot.rag.orchestrator import DEEP_RESEARCH
 
 
 class _Graph:
@@ -36,7 +36,7 @@ async def test_langgraph_engine_routes_with_all_rule_dimensions() -> None:
         "copilot.rag.graph.rag_checkpointer", object()
     ), patch(
         "copilot.rag.engines.langgraph_engine.orchestrator.select_strategy",
-        return_value=HIGH_ACCURACY,
+        return_value=DEEP_RESEARCH,
     ) as select_strategy:
         engine = LangGraphRAGEngine()
         result = await engine.query(
@@ -56,4 +56,4 @@ async def test_langgraph_engine_routes_with_all_rule_dimensions() -> None:
     }
     assert graph.state is not None
     assert graph.state["metadata"]["routing"]["zero_llm"] is True
-    assert result.metadata["rag_strategy"] == "high_accuracy"
+    assert result.metadata["rag_strategy"] == "deep_research"

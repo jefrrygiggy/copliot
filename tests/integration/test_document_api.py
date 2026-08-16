@@ -7,9 +7,14 @@ from httpx import AsyncClient
 from sqlalchemy import insert, select
 
 from copilot.infrastructure.database.models.department import DepartmentModel
-from copilot.infrastructure.database.models.document import DocumentACLModel
+from copilot.infrastructure.database.models.document import (
+    DocumentACLModel,
+    DocumentModel,
+    DocumentVersionModel,
+)
 from copilot.infrastructure.database.models.role import RoleModel
 from copilot.infrastructure.database.models.user import UserModel, user_roles
+from copilot.infrastructure.repositories.document import DocumentRepository
 from tests.conftest import grant_test_permission
 
 
@@ -465,3 +470,104 @@ class TestUploadAclReflectsReality:
         assert get_resp.json()["status"] in (
             "UPLOADING", "PROCESSING", "INDEXING", "INDEXED", "READY", "FAILED"
         )
+
+
+class TestDocumentContentVersioning:
+    async def test_content_update_stages_v2_without_overwriting_active_v1(
+        self, client: AsyncClient, db_session
+    ) -> None:
+        token = await _register_login_upload_ready(client, "versionauthor")
+        upload = await client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("policy.txt", b"old policy", "text/plain")},
+            data={"visibility": "public"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert upload.status_code == 200
+        document_id = upload.json()["document_id"]
+
+        # The test does not run RabbitMQ workers. Simulate the already-published
+        # v1 state before exercising the HTTP replacement transaction.
+        document = (
+            await db_session.execute(
+                select(DocumentModel).where(DocumentModel.id == document_id)
+            )
+        ).scalar_one()
+        original_key = document.object_key
+        document.status = "INDEXED"
+        document.active_version = 1
+        document.pending_version = None
+        version_one = (
+            await db_session.execute(
+                select(DocumentVersionModel).where(
+                    DocumentVersionModel.document_id == document_id,
+                    DocumentVersionModel.version == 1,
+                )
+            )
+        ).scalar_one()
+        version_one.status = "INDEXED"
+        await db_session.commit()
+
+        response = await client.put(
+            f"/api/v1/documents/{document_id}/content",
+            files={"file": ("policy.txt", b"new policy", "text/plain")},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "If-Match": '"1"',
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.headers["etag"] == '"2"'
+        assert response.json() == {
+            "document_id": document_id,
+            "version": 2,
+            "active_version": 1,
+            "pending_version": 2,
+            "status": "PROCESSING",
+            "changed": True,
+        }
+        db_session.expire_all()
+        staged_document = (
+            await db_session.execute(
+                select(DocumentModel).where(DocumentModel.id == document_id)
+            )
+        ).scalar_one()
+        version_two = (
+            await db_session.execute(
+                select(DocumentVersionModel).where(
+                    DocumentVersionModel.document_id == document_id,
+                    DocumentVersionModel.version == 2,
+                )
+            )
+        ).scalar_one()
+        assert staged_document.object_key == original_key
+        assert staged_document.active_version == 1
+        assert staged_document.pending_version == 2
+        assert version_two.object_key != original_key
+        assert version_two.status == "PROCESSING"
+
+        # Index completion is the publication boundary. Activation must force
+        # the serving status to INDEXED (not copy the intermediate INDEXING
+        # state), switch metadata atomically, and bump the tenant cache key.
+        repository = DocumentRepository(db_session)
+        await repository.set_version_status(document_id, 2, "INDEXING")
+        activated = await repository.activate_version(document_id, 2)
+        await db_session.commit()
+        assert activated.status == "INDEXED"
+        assert activated.active_version == 2
+        assert activated.pending_version is None
+        assert activated.object_key == version_two.object_key
+        assert await repository.get_corpus_version(activated.tenant_id) == 1
+
+    async def test_content_update_requires_if_match(
+        self, client: AsyncClient
+    ) -> None:
+        token = await _register_login_upload_ready(client, "versionprecondition")
+        response = await client.put(
+            "/api/v1/documents/not-used/content",
+            files={"file": ("policy.txt", b"new policy", "text/plain")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 428

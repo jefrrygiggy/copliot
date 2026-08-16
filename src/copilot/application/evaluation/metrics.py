@@ -10,7 +10,8 @@ The metrics fall into four families mirroring the quant-eval plan:
   (deterministic; ``retrieval_score_avg`` is the mean of the top-5 raw
   retrieval ``score`` values - a *diagnostic* number whose scale is
   backend-dependent and not comparable across strategies, so it has no
-  threshold gate. The doc-level IR metrics below carry the real signal.)
+  threshold gate. Document-level IR remains the broad signal; stable
+  evidence-level metrics distinguish competing chunking strategies.)
 * **B. Generation** — faithfulness / answer_relevancy / completeness /
   context_precision. These are *scored by an LLM judge* elsewhere; this
   module only aggregates the resulting floats. ``context_precision`` here is
@@ -329,6 +330,8 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
                                               excluded from the IR mean)
     * ``ir_metrics``                       - {recall_at_5, precision_at_5,
                                               mrr_at_5, ndcg_at_5}
+    * ``expected_evidence``                - stable document/element/text locators
+    * ``evidence_metrics``                 - evidence recall/precision/MRR/coverage
     * ``judge``                            — {faithfulness, answer_relevancy, completeness,
                                               context_precision}  (LLM-judged;
       ``context_precision`` is the judge's verdict on chunk relevance,
@@ -347,15 +350,21 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
     halu = [len(v.get("hallucination_flags") or []) for v in verifications]
     judge = [r.get("judge") or {} for r in records]
     ir = [r.get("ir_metrics") or {} for r in records]
+    evidence = [r.get("evidence_metrics") or {} for r in records]
 
     # IR metrics (MRR/NDCG/Recall/Precision@k) are only defined for questions
     # that carry ground truth (non-empty expected_documents). Out-of-scope /
     # clarification questions with no expected doc are excluded from the mean.
     gt_idx = [i for i, r in enumerate(records) if r.get("expected_documents")]
     gt_ir = [ir[i] for i in gt_idx]
+    evidence_idx = [i for i, r in enumerate(records) if r.get("expected_evidence")]
+    evidence_values = [evidence[i] for i in evidence_idx]
 
     def _gt_mean(field: str) -> float:
         return mean(i.get(field, 0.0) for i in gt_ir) if gt_ir else 0.0
+
+    def _evidence_mean(field: str) -> float:
+        return mean(i.get(field, 0.0) for i in evidence_values) if evidence_values else 0.0
 
     return {
         "count": n,
@@ -375,6 +384,13 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
             "mrr@5": _gt_mean("mrr_at_5"),
             "ndcg@5": _gt_mean("ndcg_at_5"),
             "questions_with_gt": len(gt_idx),
+        },
+        "retrieval_evidence": {
+            "evidence_recall@5": _evidence_mean("recall_at_5"),
+            "evidence_precision@5": _evidence_mean("precision_at_5"),
+            "evidence_mrr@5": _evidence_mean("mrr_at_5"),
+            "evidence_text_coverage@5": _evidence_mean("text_coverage_at_5"),
+            "questions_with_evidence": len(evidence_idx),
         },
         "generation": {
             "faithfulness": mean(j.get("faithfulness", 0.0) for j in judge),
@@ -413,6 +429,9 @@ THRESHOLDS: dict[str, dict[str, float]] = {
     "context_precision": {"target": 0.75, "min": 0.55},
     "grounded_ratio": {"target": 0.70, "min": 0.50},
     "citation_coverage": {"target": 0.60, "min": 0.40},
+    "evidence_recall@5": {"target": 0.85, "min": 0.70},
+    "evidence_precision@5": {"target": 0.60, "min": 0.40},
+    "evidence_text_coverage@5": {"target": 0.80, "min": 0.60},
 }
 
 

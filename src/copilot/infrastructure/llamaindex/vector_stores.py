@@ -41,13 +41,21 @@ def _milvus_scalar_fields() -> tuple[list[str], list[str]]:
     """
     from pymilvus import DataType
 
-    names = ["department_ids", "role_ids", "title", "filename", "chunk_index"]
+    names = [
+        "department_ids",
+        "role_ids",
+        "title",
+        "filename",
+        "chunk_index",
+        "document_version",
+    ]
     types = [
         DataType.VARCHAR,  # department_ids  (comma-joined)
         DataType.VARCHAR,  # role_ids        (comma-joined)
         DataType.VARCHAR,  # title
         DataType.VARCHAR,  # filename
         DataType.INT64,    # chunk_index
+        DataType.INT64,    # document_version (active-version isolation)
     ]
     return names, types
 

@@ -35,6 +35,7 @@ async def create_dataset(
         question=req.question,
         ground_truth=req.ground_truth,
         expected_documents=req.expected_documents,
+        expected_evidence=req.expected_evidence,
         tenant_id=ctx.tenant_id,
         category=req.category,
     )
@@ -44,6 +45,7 @@ async def create_dataset(
         "question": dataset.question,
         "ground_truth": dataset.ground_truth,
         "expected_documents": dataset.expected_documents,
+        "expected_evidence": dataset.expected_evidence,
         "category": dataset.category,
     }
 
@@ -62,6 +64,7 @@ async def create_datasets_bulk(
             question=item.question,
             ground_truth=item.ground_truth,
             expected_documents=item.expected_documents,
+            expected_evidence=item.expected_evidence,
             tenant_id=ctx.tenant_id,
             category=item.category,
         )
@@ -104,6 +107,7 @@ async def list_datasets(
             "question": d.question,
             "ground_truth": d.ground_truth,
             "expected_documents": d.expected_documents,
+            "expected_evidence": d.expected_evidence,
         }
         for d in datasets
     ]
@@ -137,6 +141,10 @@ async def run_evaluation(
                 "context_precision": r.context_precision,
                 "answer_relevancy": r.answer_relevancy,
                 "completeness": r.completeness,
+                "evidence_recall_at_k": r.evidence_recall_at_k,
+                "evidence_precision_at_k": r.evidence_precision_at_k,
+                "evidence_mrr": r.evidence_mrr,
+                "evidence_text_coverage": r.evidence_text_coverage,
                 "judge_reasoning": r.judge_reasoning,
                 "llm_judge_scores": r.llm_judge_scores,
             }
@@ -163,6 +171,10 @@ async def evaluation_history(
             "context_precision": r.context_precision,
             "answer_relevancy": r.answer_relevancy,
             "completeness": r.completeness,
+            "evidence_recall_at_k": r.evidence_recall_at_k,
+            "evidence_precision_at_k": r.evidence_precision_at_k,
+            "evidence_mrr": r.evidence_mrr,
+            "evidence_text_coverage": r.evidence_text_coverage,
             "judge_reasoning": r.judge_reasoning,
             "llm_judge_scores": r.llm_judge_scores,
         }

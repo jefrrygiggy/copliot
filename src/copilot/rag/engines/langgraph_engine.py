@@ -36,9 +36,32 @@ logger = logging.getLogger(__name__)
 
 _ANSWER_NODES = frozenset({"answer_generation", "chat", "clarification", "fallback"})
 _STREAM_TAIL_SIZE = 20
-_EMAIL_TOKEN_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-@"
-)
+_EMAIL_TOKEN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-@")
+
+
+def _retrieved_document_to_source(document: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the retriever's complete, structure-aware evidence contract."""
+
+    return {
+        "id": document.get("id", ""),
+        "content": document.get("content", ""),
+        "source": document.get("source", ""),
+        "score": document.get("score", 0.0),
+        "document_id": document.get("document_id", ""),
+        "filename": document.get("filename", ""),
+        "title": document.get("title", ""),
+        "parent_chunk_id": document.get("parent_chunk_id", ""),
+        "chunk_type": document.get("chunk_type", "child"),
+        "chunk_strategy": document.get("chunk_strategy", "fixed_window"),
+        "section_title": document.get("section_title", ""),
+        "heading_path": document.get("heading_path", []) or [],
+        "element_ids": document.get("element_ids", []) or [],
+        "element_types": document.get("element_types", []) or [],
+        "page_start": document.get("page_start"),
+        "page_end": document.get("page_end"),
+        "token_count": document.get("token_count", 0),
+        "parser": document.get("parser", ""),
+    }
 
 
 class _AnswerTokenHandler(AsyncCallbackHandler):
@@ -189,17 +212,20 @@ class LangGraphRAGEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
         _callbacks: list[AsyncCallbackHandler] | None = None,
+        _forced_intent: str | None = None,
     ) -> RAGResult:
         """Execute the RAG pipeline.
 
         Parameters
         ----------
         strategy_name:
-            Optional explicit strategy override (e.g. ``"high_accuracy"``,
-            ``"low_latency"``). Passthrough from ``POST /rag/query?strategy=``.
+            Optional explicit strategy override (``"fast_faq"``,
+            ``"standard"`` or ``"deep_research"``). Passthrough from
+            ``POST /rag/query?strategy=``.
             Unknown names fall back to orchestrator auto-selection.
         tenant_id:
             Tenant scope from the request's SecurityContext. Defaults to
@@ -225,7 +251,7 @@ class LangGraphRAGEngine:
 
         # 0. Select strategy BEFORE checking cache — ``use_cache=False``
         #    strategies bypass the cache read below.
-        route_intent = classify_intent_by_rule(question)
+        route_intent = _forced_intent or classify_intent_by_rule(question)
         route_complexity = classify_complexity_by_rule(question)
         strategy = orchestrator.select_strategy(
             question,
@@ -240,13 +266,20 @@ class LangGraphRAGEngine:
         # key is ACL/tenant/strategy/corpus-scoped via ``acl_fingerprint``;
         # a different fingerprint yields a different key -> natural miss,
         # so a cache hit never bypasses the fresh authorization decision.
+        cache_scope: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "acl_fingerprint": acl_fingerprint,
+            "strategy": strategy.name,
+        }
+        # Compatibility: older engine fakes/cache seams do not accept the new
+        # keyword. Runtime callers provide it from the transactional tenant
+        # corpus counter; legacy callers continue using the configured static
+        # generation until they are migrated.
+        if corpus_version is not None:
+            cache_scope["corpus_version"] = corpus_version
+
         if strategy.use_cache:
-            cached = await get_cached_result(
-                question,
-                tenant_id=tenant_id,
-                acl_fingerprint=acl_fingerprint,
-                strategy=strategy.name,
-            )
+            cached = await get_cached_result(question, **cache_scope)
             if cached:
                 await record_cache_hit()
                 return RAGResult(
@@ -285,18 +318,13 @@ class LangGraphRAGEngine:
                     "zero_llm": True,
                 },
                 "security_context": security_context_snapshot or {},
+                **({"forced_intent": _forced_intent} if _forced_intent else {}),
             },
         }
 
         # Build config for checkpointer (thread_id enables state persistence)
         config: dict[str, Any] = (
-            {
-                "configurable": {
-                    "thread_id": f"{tenant_id}:{user_id}:{session_id}"
-                }
-            }
-            if self._rag_checkpointer
-            else {}
+            {"configurable": {"thread_id": f"{tenant_id}:{user_id}:{session_id}"}} if self._rag_checkpointer else {}
         )
         if _callbacks:
             config["callbacks"] = _callbacks
@@ -328,21 +356,10 @@ class LangGraphRAGEngine:
 
         # Extract sources from graded or retrieved docs
         docs = result.get("graded_docs") or result.get("retrieved_docs", [])
-        sources = [
-            {
-                "id": d.get("id", ""),
-                "content": d.get("content", "")[:200],
-                "source": d.get("source", ""),
-                "score": d.get("score", 0.0),
-                # Doc identity (BC-015 IR-metrics work): the retriever carries
-                # ``document_id`` + ``filename`` per chunk; expose them so
-                # quant_eval can compute doc-level MRR/NDCG/Recall@K against the
-                # golden set's ``expected_documents`` (matched on filename stem).
-                "document_id": d.get("document_id", ""),
-                "filename": d.get("filename", ""),
-            }
-            for d in docs[:8]
-        ]
+        # Evaluation, citations and downstream clients must observe the same
+        # evidence contract emitted by the retriever. In particular, do not
+        # truncate content or drop the stable structural locators.
+        sources = [_retrieved_document_to_source(document) for document in docs[:8]]
 
         rag_result = RAGResult(
             answer=result.get("answer", ""),
@@ -384,9 +401,7 @@ class LangGraphRAGEngine:
                     "faithfulness_score": rag_result.faithfulness_score,
                     "metadata": rag_result.metadata,
                 },
-                tenant_id=tenant_id,
-                acl_fingerprint=acl_fingerprint,
-                strategy=strategy.name,
+                **cache_scope,
             )
 
         return rag_result
@@ -400,6 +415,7 @@ class LangGraphRAGEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> AsyncIterator[RAGStreamEvent]:
@@ -416,6 +432,8 @@ class LangGraphRAGEngine:
             "security_context_snapshot": security_context_snapshot,
             "_callbacks": [handler],
         }
+        if corpus_version is not None:
+            query_kwargs["corpus_version"] = corpus_version
         if latency_budget != "normal":
             query_kwargs["latency_budget"] = latency_budget
         query_task = asyncio.create_task(self.query(**query_kwargs))

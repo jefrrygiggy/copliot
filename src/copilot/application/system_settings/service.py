@@ -29,10 +29,7 @@ SETTING_DEFINITIONS: dict[str, SettingDefinition] = {
         choices=(
             "fast_faq",
             "standard",
-            "procedural",
             "deep_research",
-            "low_latency",
-            "high_accuracy",
         ),
     ),
     "knowledge_gap_top_n": SettingDefinition(

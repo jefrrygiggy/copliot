@@ -27,7 +27,7 @@ const error = ref("");
 const historyOpen = ref(false);
 const messageList = ref<HTMLElement | null>(null);
 const suggestions = computed(() => tm("chat.suggestions") as string[]);
-const strategies = ["", "fast_faq", "standard", "procedural", "deep_research", "low_latency", "high_accuracy"] as const;
+const strategies = ["", "fast_faq", "standard", "deep_research"] as const;
 const feedbackReasons = ["answer_not_relevant", "incorrect", "citation_error", "incomplete", "outdated"] as const;
 const activeStrategy = ref<string>("");
 const activeController = ref<AbortController | null>(null);

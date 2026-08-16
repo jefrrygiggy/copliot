@@ -20,6 +20,7 @@ judged.json files remain interpretable.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -116,10 +117,15 @@ class LLMJudge:
         """
         context = _build_context(sources)
 
-        faithfulness = await self._judge_faithfulness(question, answer, context)
-        answer_relevancy = await self._judge_answer_relevancy(question, answer)
-        completeness = await self._judge_completeness(question, answer, ground_truth)
-        context_precision = await self._judge_context_precision(question, context)
+        # The dimensions are independent. Running them concurrently keeps a
+        # batch evaluation bounded by one judge round-trip per question rather
+        # than four serial round-trips.
+        faithfulness, answer_relevancy, completeness, context_precision = await asyncio.gather(
+            self._judge_faithfulness(question, answer, context),
+            self._judge_answer_relevancy(question, answer),
+            self._judge_completeness(question, answer, ground_truth),
+            self._judge_context_precision(question, context),
+        )
 
         return {
             "faithfulness": faithfulness,
@@ -128,9 +134,7 @@ class LLMJudge:
             "context_precision": context_precision,
         }
 
-    async def _judge_faithfulness(
-        self, question: str, answer: str, context: str
-    ) -> JudgeResult:
+    async def _judge_faithfulness(self, question: str, answer: str, context: str) -> JudgeResult:
         """Check if the answer is supported by the retrieved context."""
         if not answer:
             return JudgeResult(0.0, "Empty answer provided.")
@@ -154,9 +158,7 @@ Answer: {answer}"""
 
         return await self._invoke_judge(prompt, "faithfulness")
 
-    async def _judge_answer_relevancy(
-        self, question: str, answer: str
-    ) -> JudgeResult:
+    async def _judge_answer_relevancy(self, question: str, answer: str) -> JudgeResult:
         """Check if the answer addresses the question."""
         if not answer:
             return JudgeResult(0.0, "Empty answer provided.")
@@ -175,9 +177,7 @@ Answer: {answer}"""
 
         return await self._invoke_judge(prompt, "answer_relevancy")
 
-    async def _judge_completeness(
-        self, question: str, answer: str, ground_truth: str
-    ) -> JudgeResult:
+    async def _judge_completeness(self, question: str, answer: str, ground_truth: str) -> JudgeResult:
         """Check if the answer covers the ground truth."""
         if not answer:
             return JudgeResult(0.0, "Empty answer provided.")
@@ -200,9 +200,7 @@ Answer: {answer}"""
 
         return await self._invoke_judge(prompt, "completeness")
 
-    async def _judge_context_precision(
-        self, question: str, context: str
-    ) -> JudgeResult:
+    async def _judge_context_precision(self, question: str, context: str) -> JudgeResult:
         """Check if the retrieved chunks are relevant to the question."""
         if not context.strip():
             return JudgeResult(0.0, "No context retrieved.")

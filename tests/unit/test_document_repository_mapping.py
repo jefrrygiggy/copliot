@@ -97,10 +97,9 @@ class TestToDtoMapping:
         assert out.status == DocumentStatus.UPLOADING.value
         # retry_count defaults to 0 when the DTO carries None.
         assert out.retry_count == 0
+        assert out.created_at is not None
 
-    async def test_get_by_id_returns_dto_or_none(
-        self, repo: DocumentRepository, session: AsyncSession
-    ) -> None:
+    async def test_get_by_id_returns_dto_or_none(self, repo: DocumentRepository, session: AsyncSession) -> None:
         created = await _seed(repo, session)
         got = await repo.get_by_id(created.id)
         assert isinstance(got, DocumentDTO)
@@ -110,20 +109,14 @@ class TestToDtoMapping:
     async def test_find_by_hash_excludes_deleted_and_maps_dto(
         self, repo: DocumentRepository, session: AsyncSession
     ) -> None:
-        await _seed(
-            repo, session, status=DocumentStatus.DELETED.value, document_hash="dup"
-        )
+        await _seed(repo, session, status=DocumentStatus.DELETED.value, document_hash="dup")
         assert await repo.find_by_hash("user-1", "dup") is None
-        active = await _seed(
-            repo, session, status=DocumentStatus.READY.value, document_hash="dup2"
-        )
+        active = await _seed(repo, session, status=DocumentStatus.READY.value, document_hash="dup2")
         found = await repo.find_by_hash("user-1", "dup2")
         assert isinstance(found, DocumentDTO)
         assert found.id == active.id
 
-    async def test_list_and_count_return_dtos(
-        self, repo: DocumentRepository, session: AsyncSession
-    ) -> None:
+    async def test_list_and_count_return_dtos(self, repo: DocumentRepository, session: AsyncSession) -> None:
         await _seed(repo, session, document_hash="a")
         await _seed(repo, session, document_hash="b")
         docs = await repo.list_documents(0, 10)
@@ -135,9 +128,7 @@ class TestToDtoMapping:
     async def test_list_count_and_id_lookup_exclude_soft_deleted_documents(
         self, repo: DocumentRepository, session: AsyncSession
     ) -> None:
-        active = await _seed(
-            repo, session, status=DocumentStatus.READY.value, document_hash="active"
-        )
+        active = await _seed(repo, session, status=DocumentStatus.READY.value, document_hash="active")
         deleted = await _seed(
             repo,
             session,
@@ -211,9 +202,7 @@ class TestUpdateDocument:
         assert refreshed.version == 2
         assert refreshed.status == DocumentStatus.PROCESSING.value
 
-    async def test_update_document_not_found_raises(
-        self, repo: DocumentRepository
-    ) -> None:
+    async def test_update_document_not_found_raises(self, repo: DocumentRepository) -> None:
         ghost = DocumentDTO(
             id=str(uuid4()),
             title="g",
@@ -230,9 +219,7 @@ class TestUpdateDocument:
 
 
 class TestUpdateAclFromDescriptors:
-    async def test_update_acl_accepts_plain_dicts(
-        self, repo: DocumentRepository, session: AsyncSession
-    ) -> None:
+    async def test_update_acl_accepts_plain_dicts(self, repo: DocumentRepository, session: AsyncSession) -> None:
         from sqlalchemy import select
 
         created = await _seed(repo, session)
@@ -243,17 +230,13 @@ class TestUpdateAclFromDescriptors:
         ]
         await repo.update_acl(created.id, entries)
         await session.flush()
-        result = await session.execute(
-            select(DocumentACLModel).where(DocumentACLModel.document_id == created.id)
-        )
+        result = await session.execute(select(DocumentACLModel).where(DocumentACLModel.document_id == created.id))
         rows = list(result.scalars().all())
         assert len(rows) == 2
         assert {r.department_id for r in rows} == {"dept-1", None}
         assert {r.role_id for r in rows} == {None, "role-1"}
 
-    async def test_update_acl_replaces_existing(
-        self, repo: DocumentRepository, session: AsyncSession
-    ) -> None:
+    async def test_update_acl_replaces_existing(self, repo: DocumentRepository, session: AsyncSession) -> None:
         from sqlalchemy import select
 
         created = await _seed(repo, session)
@@ -268,9 +251,7 @@ class TestUpdateAclFromDescriptors:
             [{"id": str(uuid4()), "document_id": created.id, "role_id": "r-new"}],
         )
         await session.flush()
-        result = await session.execute(
-            select(DocumentACLModel).where(DocumentACLModel.document_id == created.id)
-        )
+        result = await session.execute(select(DocumentACLModel).where(DocumentACLModel.document_id == created.id))
         rows = list(result.scalars().all())
         assert len(rows) == 1
         assert rows[0].role_id == "r-new"

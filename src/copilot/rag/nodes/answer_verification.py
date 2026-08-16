@@ -10,7 +10,7 @@ Behaviour per verdict (configurable via strategy metadata key
 =============  ===========================================================
 level          action
 =============  ===========================================================
-``"none"``     skip verification entirely (fast_faq / low_latency)
+``"none"``     skip verification entirely (reserved; no current public profile)
 ``"basic"``    record the diagnostic metadata without mutating the answer
 ``"full"``     record full diagnostics; regeneration is currently disabled
 =============  ===========================================================
@@ -67,7 +67,7 @@ class AnswerVerificationNode:
         # full state plus answer_generation's own {**state} return both wrote
         # user_id/metadata in the same superstep -- last_value channels reject that
         # with INVALID_CONCURRENT_GRAPH_UPDATE. This only affected verification_level
-        # "full" (deep_research/procedural/high_accuracy), crashing them on every
+        # "full" (deep_research), crashing it on every
         # fail verdict. Verification still records verdict/grounded_ratio/etc.
         if level == "full" and result.verdict == "fail":
             metadata["verification_regenerated"] = -1  # regeneration disabled

@@ -130,7 +130,7 @@ async def run(base_url: str, password: str, *, include_rag: bool) -> None:
         if include_rag:
             response = await client.post(
                 f"{base_url}/rag/query",
-                params={"strategy": "low_latency"},
+                params={"strategy": "fast_faq"},
                 headers=_headers(tokens["engineer_demo"]),
                 json={
                     "session_id": "smoke-engineer",

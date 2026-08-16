@@ -45,6 +45,37 @@ async def test_parent_expansion_keeps_match_provenance_and_deduplicates(monkeypa
     assert result[0]["context_expanded"] is True
 
 
+async def test_parent_expansion_rejects_parent_from_old_version(monkeypatch) -> None:
+    parent = SimpleNamespace(
+        id="parent-1",
+        document_id="doc-1",
+        document_version=1,
+        chunk_text="旧版父级上下文",
+    )
+
+    class Repo:
+        def __init__(self, session):
+            del session
+
+        async def get_chunks_by_ids(self, ids):
+            return [parent]
+
+    monkeypatch.setattr("copilot.infrastructure.database.connection.async_session_factory", lambda: _SessionContext())
+    monkeypatch.setattr("copilot.infrastructure.repositories.document.DocumentRepository", Repo)
+    child = {
+        "id": "child-2",
+        "document_id": "doc-1",
+        "document_version": 2,
+        "parent_chunk_id": "parent-1",
+        "content": "新版命中",
+        "score": 0.9,
+    }
+
+    result = await _expand_parent_context([child])
+
+    assert result == [child]
+
+
 async def test_global_chunk_dedup_keeps_first_reranked_occurrence() -> None:
     docs = [
         {"id": "chunk-1", "document_id": "doc-1", "content": "高分", "score": 0.9},

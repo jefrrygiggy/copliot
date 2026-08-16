@@ -70,7 +70,7 @@ async def rag_query(
     strategy: str | None = Query(
         default=None,
         description=(
-            "Optional strategy override: fast_faq | standard | procedural | deep_research | low_latency | high_accuracy"
+            "Optional strategy override: fast_faq | standard | deep_research"
         ),
     ),
 ) -> RAGQueryResponse:

@@ -24,6 +24,7 @@ SOURCE relationship, regardless of what is in ``node.metadata``.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Sequence
 
@@ -64,6 +65,17 @@ def build_text_nodes(
         # children carry precise embeddings/BM25 terms and reference them.
         if getattr(chunk, "chunk_type", "child") == "parent":
             continue
+        chunk_metadata = getattr(chunk, "chunk_metadata", {}) or {}
+        # The chunk row is authoritative here: while a replacement version is
+        # being indexed, ``document.active_version`` still points at the old
+        # serving version. Falling back keeps legacy fixtures/schema usable
+        # during the rolling migration, but persisted rows always supply the
+        # explicit chunk version.
+        document_version = int(
+            getattr(chunk, "document_version", None)
+            or getattr(document, "active_version", None)
+            or getattr(document, "version", 1)
+        )
         node = TextNode(
             id_=str(chunk.id),
             text=chunk.chunk_text,
@@ -84,11 +96,19 @@ def build_text_nodes(
                 "title": document.title,
                 "filename": document.filename,
                 "chunk_index": chunk.chunk_index,
+                "document_version": document_version,
                 "chunk_hash": chunk.chunk_hash,
                 "chunk_type": getattr(chunk, "chunk_type", "child"),
                 "parent_chunk_id": getattr(chunk, "parent_chunk_id", None) or "",
                 "chunk_strategy": getattr(chunk, "chunk_strategy", "fixed_window"),
-                "section_title": (getattr(chunk, "chunk_metadata", {}) or {}).get("section_title", ""),
+                "section_title": chunk_metadata.get("section_title", ""),
+                "heading_path": chunk_metadata.get("heading_path", []),
+                "element_ids": chunk_metadata.get("element_ids", []),
+                "element_types": chunk_metadata.get("element_types", []),
+                "page_start": chunk_metadata.get("page_start"),
+                "page_end": chunk_metadata.get("page_end"),
+                "token_count": chunk_metadata.get("token_count", 0),
+                "parser": chunk_metadata.get("parser", ""),
             },
         )
         nodes.append(node)
@@ -115,7 +135,10 @@ async def ingest_nodes(nodes: list[TextNode]) -> None:
     await pipeline.arun(nodes=nodes)
 
 
-async def delete_document_from_stores(document_id: str) -> None:
+async def delete_document_from_stores(
+    document_id: str,
+    document_version: int | None = None,
+) -> None:
     """Idempotent pre-index cleanup: drop a document's nodes from the v2 store.
 
     Only Milvus is touched - BM25 reads from the DB ``document_chunks`` table,
@@ -126,6 +149,40 @@ async def delete_document_from_stores(document_id: str) -> None:
     """
     milvus_vs = get_milvus_vector_store()
     try:
-        await milvus_vs.adelete(ref_doc_id=document_id)
+        if document_version is None:
+            # Backward-compatible hard-delete / legacy re-index cleanup.
+            await milvus_vs.adelete(ref_doc_id=document_id)
+        else:
+            # ``MilvusVectorStore.adelete`` only accepts a ref_doc_id and would
+            # remove every version. Resolve the exact pair to primary keys via
+            # the underlying async client, then delete only those rows.
+            doc_literal = json.dumps(str(document_id))
+            entries = await milvus_vs.aclient.query(
+                collection_name=milvus_vs.collection_name,
+                filter=(
+                    f"document_id == {doc_literal} and "
+                    f"document_version == {int(document_version)}"
+                ),
+                output_fields=["id"],
+            )
+            ids = [entry["id"] for entry in entries if entry.get("id") is not None]
+            if ids:
+                await milvus_vs.aclient.delete(
+                    collection_name=milvus_vs.collection_name,
+                    pks=ids,
+                )
     except Exception:
-        logger.warning("Milvus delete failed for doc %s", document_id, exc_info=True)
+        logger.warning(
+            "Milvus delete failed for doc %s version %s",
+            document_id,
+            document_version,
+            exc_info=True,
+        )
+
+
+async def delete_document_version_from_stores(
+    document_id: str,
+    document_version: int,
+) -> None:
+    """Delete one indexed document version without disturbing the active one."""
+    await delete_document_from_stores(document_id, document_version)

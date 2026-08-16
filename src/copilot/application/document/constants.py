@@ -18,7 +18,7 @@ from __future__ import annotations
 #: declared MIME whitelist (in :mod:`copilot.application.document.validation`)
 #: refine this coarse allow-list per type.
 ALLOWED_FILE_TYPES: frozenset[str] = frozenset(
-    {"pdf", "docx", "txt", "md", "xlsx", "pptx"}
+    {"pdf", "docx", "txt", "md"}
 )
 
 __all__ = ["ALLOWED_FILE_TYPES"]

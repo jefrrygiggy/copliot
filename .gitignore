@@ -52,6 +52,7 @@ dmypy.json
 *.db
 *.sqlite
 *.sqlite3
+/backups/
 
 # Logs
 *.log

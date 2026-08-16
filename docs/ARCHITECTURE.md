@@ -102,7 +102,7 @@ Chat, clarification, and tool execution are side branches. Query-understanding
 and multi-query expansion are intentionally owned by the Multi-Agent
 Supervisor, so Research does not create a second planning layer.
 
-Before invoking the graph, a deterministic router selects one of six strategies
+Before invoking the graph, a deterministic router selects one of three strategies
 from intent, rule-classified complexity, keywords, and the caller's latency
 budget. It makes no LLM call. Every strategy keeps Dense + BM25 hybrid retrieval;
 only top-k, cache, context budget, source diversity, and verification depth vary.
@@ -151,17 +151,19 @@ never reaches the assistant-message commit.
 # Multi-Agent Human Approval
 
 `RAG_ENGINE=multi_agent` performs one capability decision at the engine
-boundary. The router returns `rag_fast`, `ops`, `analyst`, or `multi_agent`
+boundary. The router returns `rag_fast`, `ops`, `quality`, or `multi_agent`
 and has a deterministic keyword fallback when the model is unavailable.
 Knowledge questions take the single LangGraph fast path. A single operation or
-analysis request enters the graph with a pre-seeded one-step Ops/Analyst plan,
+analysis request enters the graph with a pre-seeded one-step Ops/Quality plan,
 so it cannot be mistaken for ordinary RAG. Multi-role requests enter the
-Supervisor, which plans bounded work for Research, Ops, Analyst, and Reviewer.
+Supervisor, which plans bounded work for Research, Ops, Quality, and Reviewer.
 All Anthropic-compatible routing/tool-selection calls include both system and
 human turns; a system-only `/messages` request is never emitted. Research uses an isolated
 `{session}:research:{step}` checkpoint namespace and returns its citations,
-verification verdict, and faithfulness score. Reviewer reuses those diagnostics
-as a policy gate instead of paying for the same check twice. Built-in tools are
+verification verdict, claims, and faithfulness score. The Supervisor LLM selects
+Reviewer only for cross-document, high-risk, conflicting, or explicitly verified
+answers. Plan validation forces Reviewer to depend on prior Research steps, and
+Reviewer reuses their diagnostics instead of paying for the same check twice. Built-in tools are
 registered explicitly during application startup, so Agent capability never
 depends on whether an MCP discovery endpoint happened to run first.
 
@@ -191,28 +193,58 @@ provider wiring and embedding dimension without recurring paid inference.
 ```
 Document Upload
    ↓ validate file + required visibility (public / department / role / user)
-MySQL transaction: document + initial ACL + versioned parse outbox event
+MinIO immutable source object
+   ↓
+MySQL transaction: logical document + v1 snapshot + initial ACL + versioned parse outbox event
    ↓
 Outbox dispatcher (FOR UPDATE SKIP LOCKED + Publisher Confirm + persistent message)
    ↓
 RabbitMQ Exchange (topic: "copilot", at-least-once)
    ↓
-document.parse   ←  semantic boundaries → parent 1200 → child 400/60
+document.parse   ←  layout-aware element tree → version-scoped heading-aware parent/child chunks
    ↓
 document.embed   ←  EmbeddingConsumer uses BGE (Redis-cached, recomputes on miss)
    ↓
-document.index   ←  IndexConsumer writes via LlamaIndex IngestionPipeline + native VectorStores
+document.index   ←  IndexConsumer replaces only (document_id, document_version) in Milvus
+                    then atomically switches active_version and bumps tenant corpus generation
+                    via LlamaIndex IngestionPipeline + native VectorStores
                     (MilvusVectorStore, v2 collection; BM25 reads the DB corpus (no ES index; idempotent
                     delete-by-document before re-insert; ACL metadata as scalar/keyword fields)
    ↓ same DB transaction: mark INDEXED + write gap-regression outbox events
 knowledge_gap.reverify ← rerun original failed question → compare metrics → archive or keep open
 ```
 
+`document.parse` accepts four formats and applies a dedicated mainstream
+preprocessor before the shared parent/child chunker:
+
+| Format | Type-specific preprocessing |
+| --- | --- |
+| TXT | BOM/UTF-8 fast path, Chinese GB18030 preference, `charset-normalizer` fallback, Unicode NFKC and control-character cleanup |
+| Markdown | `markdown-it-py` CommonMark tokens; removes front matter/comments while retaining headings, lists, tables and code blocks |
+| DOCX | `python-docx`按OOXML正文顺序恢复Heading、段落、列表、表格和题注；页眉页脚不进入正文树 |
+| PDF | Docling优先恢复阅读顺序、Heading、列表、表格、题注、页码/坐标并支持OCR；失败时回退到`pypdf`版面文本与页眉页脚清理 |
+
+四种解析器统一输出有序 `StructuredDocument`/`DocumentElement`，而不是先压平成纯文本。
+`heading_aware_parent_child` 只在单个元素超长时使用Overlap；表格独立切片，超长表格按行拆分并重复表头。
+子Chunk目标360 Token、硬上限480 Token，避免超过BGE的512位置上限；父Chunk最大1000 Token，
+只保存在MySQL并在Rerank后扩展，不参与Embedding。Chunk metadata保留heading path、element ids/types、
+页码范围、parser和token count。
+
 The upload transaction never publishes directly to RabbitMQ. Multiple
 dispatchers safely compete for pending rows with `SKIP LOCKED`; only a confirmed
-publish advances the Outbox state. Consumers deduplicate by `event_id`, reject a
-stale `document_version`, and make indexing replace-by-document idempotent.
+publish advances the Outbox state. Consumers deduplicate by `event_id` and
+process a build only while `event.document_version == documents.pending_version`
+(with a constrained legacy-v1 compatibility path). Parse deletes only that
+version's chunks and index deletes only that version's vectors. This also rejects
+failed/cancelled same-version messages that arrive late; comparing only
+`current_version > event_version` is not sufficient.
 This is at-least-once delivery with idempotent effects, not an exactly-once claim.
+An administrator can call `POST /documents/{id}/reprocess` for a terminal
+document: the original immutable MinIO object is reused as a pending revision,
+and the same Outbox pipeline rebuilds chunks/indexes without interrupting a
+healthy active revision. `PUT /documents/{id}/content` follows the same path but
+stores new immutable bytes under a unique per-attempt key. Its `If-Match` CAS
+prevents lost updates; chunk hashes reuse unchanged embeddings from Redis.
 
 The knowledge-governance loop reuses the same reliability contract. Negative
 feedback is stored as an idempotent occurrence and merged into a tenant-scoped
@@ -229,6 +261,14 @@ Milvus `async_add`; single-write, BM25 reads the DB, no ES double-write). Embedd
 runs with *empty* transformations (no re-embedding). Retrieval reads via `HybridLlamaRetriever`
 (`infrastructure/llamaindex/retriever.py`). The legacy `milvus_client` singleton remains
 for the old v1 collection; the v2 Milvus store (`document_chunks_v2`) + DB-sourced BM25 are what the RRF retriever reads.
+
+For every request the retriever captures one MySQL snapshot of `INDEXED/READY`
+document IDs and their `active_version`. Dense retrieval pushes
+`ACL AND OR(document_id, document_version)` into Milvus; BM25 builds only the
+same active-version corpus. Both legs are checked again before RRF, and parent
+expansion requires the same document ID and version. Pending, historical, or
+unversioned vector rows therefore fail closed. Historical objects/chunks may be
+retained for rollback or delayed garbage collection without becoming searchable.
 
 Only child chunks enter Embedding, Milvus and BM25. Parent rows remain in
 MySQL. After RRF and reranking, child hits are expanded to same-document parents
@@ -356,7 +396,8 @@ The RAG cache key components are: `version` (`v3`; bumping invalidates all prior
 `tenant_id` (from the request `SecurityContext`), `acl_fingerprint`
 (`SecurityContext.acl_fingerprint()` — the authorization decision encoded into the key,
 so an entry written under one ACL is a miss for a different ACL), `corpus_version`
-(`settings.RAG_CORPUS_VERSION`, default `1`; bump after re-embed/re-index),
+(the tenant's transactional `tenant_corpus_versions.corpus_version`; a lookup
+failure uses a one-shot namespace rather than risking a stale hit),
 `strategy` (RAG strategy name, e.g. `standard`; `default` when absent), and
 `question_hash` (`sha256(normalized_question)[:16]`, normalized as `strip().lower()`).
 
@@ -469,7 +510,7 @@ Document ACL two-boundary zero-trust (see "ACL: Two-Boundary Zero-Trust" above)
 override of the RAG retrieval strategy. The `ChatService` reads
 `session.strategy` before each `engine.query` / `engine.stream_query` call and
 forwards it as `strategy_name` to the RAG engine. The orchestrator's
-`STRATEGY_MAP` (`fast_faq | standard | procedural | deep_research | low_latency | high_accuracy`)
+`STRATEGY_MAP` (`fast_faq | standard | deep_research`)
 maps the override to a configured `RAGStrategy`; a missing/invalid value
 falls back to automatic selection. `POST /chat/sessions` accepts an optional
 `strategy`; `PUT /chat/sessions/{session_id}/strategy` updates it at runtime
@@ -529,9 +570,9 @@ and MySQL row locking to avoid lost counter increments.
 
 RAG 系统的端到端量化测试，使用 **多 agent 并行** 执行。详见 [docs/QUANT_EVAL.md](QUANT_EVAL.md)。
 
-- **测试矩阵**：6 个 RAG 策略 × 20 题金标准（5 类别）= 120 次查询
-- **指标体系**：4 维 13 指标（检索质量 / 生成质量 / 校验层 / 性能成本）
-- **编排**：Workflow 3 阶段 13 subagent（6 run → 6 judge pipeline → 1 synthesize）
+- **回归口径**：固定金标准先比较baseline/candidate，发布前再按当前3档运行配置检查局部退化
+- **指标体系**：文档级IR、证据级检索、生成质量、规则校验和性能成本；指标用于判断改动是否提升，不把档位当主报告维度
+- **编排**：run → judge → aggregate/report，所有产物记录代码、数据集、模型与RAG配置版本
 - **工具链**：`src/copilot/application/evaluation/metrics.py`（纯函数指标）、`scripts/quant_eval.py`（切片执行）、`scripts/quant_judge_merge.py`（judge 合并）、`scripts/quant_report.py`（报告聚合）、`.claude/workflows/quant_eval.wf.js`（编排）
 - **校验层纳入报告**：`answer_verification` 的 verdict / grounded_ratio / citation_coverage 首次作为量化指标
 - **指标命名澄清**：`retrieval_score_avg`（top-5 检索片段原始 score 均值，诊断性、不进 gate）与 `context_precision`（gen，LLM 裁判的上下文精度，受 0.75/0.55 阈值约束）已分离命名，消除"原始 score 均值被误标为上下文精度并误判 FAIL"的语义冲突（详见 [QUANT_EVAL.md](QUANT_EVAL.md)）。`quant_report.py --reaggregate` 可在指标定义变更后从既有 records 重算 summary，无需重跑 eval。

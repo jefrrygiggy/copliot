@@ -6,8 +6,8 @@
 
 ## 数据规模
 
-- 14 篇知识文档，其中 8 篇公共文档、6 篇受限文档。
-- 当前完整索引生成 40 个 MySQL/Milvus chunk。
+- 32 篇异构知识文档：Markdown 13 篇、TXT 6 篇、DOCX 6 篇、PDF 7 篇；同时覆盖公共、部门和角色级 ACL。
+- 全部文档经统一的结构化解析与 Heading-aware parent-child 切片后写入 MySQL/Milvus。
 - 35 条稳定 ID 的 golden dataset，覆盖简单、组合、流程和权限问题。
 - 4 个演示账号，分别代表管理员、研发、知识运营和财务。
 - 6 条知识缺口样例，既包含已被新文档解决的问题，也包含待运营处理的问题。
@@ -30,6 +30,29 @@
 | `engineering_release_policy.md` | 发布窗口、灰度和回滚阈值 | ENGINEER | 发布窗口和 5/25/50/100 灰度 |
 | `finance_budget_2026.md` | 云预算和采购审批 | 财务部门 | Q3 预算总额及三个分项 |
 | `knowledge_governance_playbook.md` | 入库、评测和内容待办 | KNOWLEDGE_MANAGER | 内容待办的完整处理步骤 |
+
+### 异构评测扩展集
+
+| 格式 | 文件 | 主题 | ACL |
+|---|---|---|---|
+| TXT | `office_access_safety.txt` | 门禁、访客与异常处置 | 公共 |
+| TXT | `payroll_benefits_faq.txt` | 发薪与补充医疗 | 公共 |
+| TXT | `data_backup_contacts.txt` | 备份联系人与升级规则 | ENGINEER |
+| TXT | `cafeteria_shuttle_guide.txt` | 园区餐厅与班车 | 公共 |
+| TXT | `legal_contract_intake.txt` | 合同初审材料与 SLA | 公共 |
+| DOCX | `project_delivery_playbook.docx` | 项目里程碑与状态分级 | 公共 |
+| DOCX | `performance_review_policy.docx` | 绩效校准与申诉 | 公共 |
+| DOCX | `crm_sales_process.docx` | 商机与折扣审批 | 公共 |
+| DOCX | `asset_inventory_policy.docx` | IT 资产盘点与报废 | 研发部门 |
+| DOCX | `training_certification_guide.docx` | 培训与认证 | 公共 |
+| DOCX | `business_continuity_plan.docx` | 业务连续性与恢复目标 | 公共 |
+| PDF | `cloud_resource_quota.pdf` | 云资源配额与扩容 | ENGINEER |
+| PDF | `database_backup_standard.pdf` | 数据库备份与恢复 | ENGINEER |
+| PDF | `privacy_request_sop.pdf` | 个人信息权利请求 | 公共 |
+| PDF | `vendor_security_assessment.pdf` | 供应商安全准入 | 公共 |
+| PDF | `api_gateway_operations.pdf` | API 网关限流与熔断 | ENGINEER |
+| PDF | `quality_release_checklist.pdf` | 软件质量发布门禁 | ENGINEER |
+| PDF | `customer_onboarding_sop.pdf` | 企业客户开通交付 | 公共 |
 
 ## 角色可见性
 

@@ -11,6 +11,7 @@ class EvaluationDataset:
     question: str
     ground_truth: str
     expected_documents: list[dict]
+    expected_evidence: list[dict]
 
 
 @dataclass
@@ -22,4 +23,8 @@ class EvaluationRecord:
     faithfulness: float = 0.0
     context_precision: float = 0.0
     answer_relevancy: float = 0.0
+    evidence_recall_at_k: float = 0.0
+    evidence_precision_at_k: float = 0.0
+    evidence_mrr: float = 0.0
+    evidence_text_coverage: float = 0.0
     created_at: datetime | None = None

@@ -32,6 +32,12 @@ import logging
 import sys
 from pathlib import Path
 
+from copilot.application.evaluation.chunk_metrics import (
+    evidence_mrr_at_k,
+    evidence_precision_at_k,
+    evidence_recall_at_k,
+    evidence_text_coverage_at_k,
+)
 from copilot.application.evaluation.metrics import (
     aggregate_slice,
     dedupe_doc_keys,
@@ -66,6 +72,7 @@ MATRIX_METRICS: list[tuple[str, str]] = [
     ("citation_coverage", "引用覆盖"),
 ]
 
+
 # Metric → (section, key) path inside the slice summary dict.
 def _lookup(summary: dict, metric: str) -> float:
     """Pull a metric value out of a slice summary by name."""
@@ -94,10 +101,21 @@ IR_MATRIX_METRICS: list[tuple[str, str]] = [
     ("precision@5", "精度"),
 ]
 
+EVIDENCE_MATRIX_METRICS: list[tuple[str, str]] = [
+    ("evidence_recall@5", "证据召回率"),
+    ("evidence_mrr@5", "证据MRR"),
+    ("evidence_precision@5", "证据精度"),
+    ("evidence_text_coverage@5", "证据文本覆盖率"),
+]
+
 
 def _lookup_ir(summary: dict, key: str) -> float:
     """Pull a doc-level IR metric out of the ``retrieval_ir`` block."""
     return float(summary.get("retrieval_ir", {}).get(key, 0.0) or 0.0)
+
+
+def _lookup_evidence(summary: dict, key: str) -> float:
+    return float(summary.get("retrieval_evidence", {}).get(key, 0.0) or 0.0)
 
 
 def _load_slices(inputs: list[str]) -> list[dict]:
@@ -155,13 +173,15 @@ def _refresh_golden_truth(slices: list[dict], dataset_path: Path) -> None:
             case = truth_by_id[case_id]
             expected_documents = list(case.get("expected_documents") or [])
             expected_keywords = list(case.get("expected_keywords") or [])
+            expected_evidence = list(case.get("expected_evidence") or [])
+            sources = list(record.get("sources", []))
             retrieved_doc_keys = dedupe_doc_keys(
-                doc_key_from_filename(source.get("filename", ""))
-                for source in record.get("sources", [])
+                doc_key_from_filename(source.get("filename", "")) for source in record.get("sources", [])
             )
             record["ground_truth"] = str(case.get("ground_truth", ""))
             record["expected_keywords"] = expected_keywords
             record["expected_documents"] = expected_documents
+            record["expected_evidence"] = expected_evidence
             record["keyword_recall"] = keyword_recall(
                 str(record.get("answer", "")),
                 expected_keywords,
@@ -171,18 +191,16 @@ def _refresh_golden_truth(slices: list[dict], dataset_path: Path) -> None:
                 expected_keywords,
             )
             record["ir_metrics"] = {
-                "recall_at_5": round(
-                    recall_at_k(retrieved_doc_keys, expected_documents, 5), 3
-                ),
-                "precision_at_5": round(
-                    precision_at_k(retrieved_doc_keys, expected_documents, 5), 3
-                ),
-                "mrr_at_5": round(
-                    mrr_at_k(retrieved_doc_keys, expected_documents, 5), 3
-                ),
-                "ndcg_at_5": round(
-                    ndcg_at_k(retrieved_doc_keys, expected_documents, 5), 3
-                ),
+                "recall_at_5": round(recall_at_k(retrieved_doc_keys, expected_documents, 5), 3),
+                "precision_at_5": round(precision_at_k(retrieved_doc_keys, expected_documents, 5), 3),
+                "mrr_at_5": round(mrr_at_k(retrieved_doc_keys, expected_documents, 5), 3),
+                "ndcg_at_5": round(ndcg_at_k(retrieved_doc_keys, expected_documents, 5), 3),
+            }
+            record["evidence_metrics"] = {
+                "recall_at_5": round(evidence_recall_at_k(sources, expected_evidence, 5), 3),
+                "precision_at_5": round(evidence_precision_at_k(sources, expected_evidence, 5), 3),
+                "mrr_at_5": round(evidence_mrr_at_k(sources, expected_evidence, 5), 3),
+                "text_coverage_at_5": round(evidence_text_coverage_at_k(sources, expected_evidence, 5), 3),
             }
         slice_data["truth_refresh"] = {
             "dataset": dataset_path.as_posix(),
@@ -207,6 +225,18 @@ def _per_category_breakdown(slices: list[dict]) -> dict[str, dict[str, dict]]:
             by_cat.setdefault(r.get("category", "?"), []).append(r)
         for cat, recs in by_cat.items():
             out[strategy][cat] = aggregate_slice(recs)
+    return out
+
+
+def _per_document_type_breakdown(slices: list[dict]) -> dict[str, dict[str, dict]]:
+    """Aggregate records by source format to expose heterogeneous-parser regressions."""
+    out: dict[str, dict[str, dict]] = {}
+    for slice_data in slices:
+        strategy = slice_data.get("strategy", "?")
+        by_type: dict[str, list[dict]] = {}
+        for record in slice_data.get("records", []):
+            by_type.setdefault(str(record.get("document_type") or "unknown"), []).append(record)
+        out[strategy] = {document_type: aggregate_slice(records) for document_type, records in by_type.items()}
     return out
 
 
@@ -261,6 +291,26 @@ def _md_ir_matrix(slices: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _md_evidence_matrix(slices: list[dict]) -> str:
+    if not slices:
+        return "_无切片数据_\n"
+    strategies = [s.get("strategy", "?") for s in slices]
+    lines = [
+        "| 指标 | " + " | ".join(strategies) + " |",
+        "|---|" + "|".join("---" for _ in strategies) + "|",
+    ]
+    for key, label in EVIDENCE_MATRIX_METRICS:
+        row = [f"{label} ({key})"]
+        row.extend(f"{_lookup_evidence(s.get('summary', {}), key):.3f}" for s in slices)
+        lines.append("| " + " | ".join(row) + " |")
+    count_row = ["带证据真值题数"]
+    count_row.extend(
+        str(s.get("summary", {}).get("retrieval_evidence", {}).get("questions_with_evidence", 0)) for s in slices
+    )
+    lines.append("| " + " | ".join(count_row) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def _md_performance(slices: list[dict]) -> str:
     lines = ["| 策略 | 题数 | p50(ms) | p95(ms) | max(ms) | tokens | tokens/题 |", "|---|---|---|---|---|---|---|"]
     for s in slices:
@@ -268,9 +318,9 @@ def _md_performance(slices: list[dict]) -> str:
         cost = s.get("summary", {}).get("cost", {})
         n = perf.get("count", 0)
         lines.append(
-            f"| {s.get('strategy','?')} | {n} | {perf.get('p50_ms',0)} | "
-            f"{perf.get('p95_ms',0)} | {perf.get('max_ms',0)} | "
-            f"{cost.get('total',0)} | {cost.get('per_query_avg',0)} |"
+            f"| {s.get('strategy', '?')} | {n} | {perf.get('p50_ms', 0)} | "
+            f"{perf.get('p95_ms', 0)} | {perf.get('max_ms', 0)} | "
+            f"{cost.get('total', 0)} | {cost.get('per_query_avg', 0)} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -283,10 +333,10 @@ def _md_verification(slices: list[dict]) -> str:
     for s in slices:
         v = s.get("summary", {}).get("verification", {})
         lines.append(
-            f"| {s.get('strategy','?')} | {v.get('pass',0)} | {v.get('warn',0)} | "
-            f"{v.get('fail',0)} | {v.get('none',0)} | {v.get('pass_rate',0)} | "
-            f"{v.get('avg_grounded_ratio',0):.2f} | {v.get('avg_citation_coverage',0):.2f} | "
-            f"{v.get('avg_hallucination_flags',0):.1f} |"
+            f"| {s.get('strategy', '?')} | {v.get('pass', 0)} | {v.get('warn', 0)} | "
+            f"{v.get('fail', 0)} | {v.get('none', 0)} | {v.get('pass_rate', 0)} | "
+            f"{v.get('avg_grounded_ratio', 0):.2f} | {v.get('avg_citation_coverage', 0):.2f} | "
+            f"{v.get('avg_hallucination_flags', 0):.1f} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -315,6 +365,27 @@ def _md_category_breakdown(breakdown: dict[str, dict[str, dict]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _md_document_type_breakdown(breakdown: dict[str, dict[str, dict]]) -> str:
+    if not breakdown:
+        return "_无文档类型数据_\n"
+    lines = [
+        "| 策略 | 类型 | 题数 | 文档 Recall@5 | 证据 Recall@5 | 证据 MRR@5 | 文本覆盖@5 | p95(ms) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for strategy in sorted(breakdown):
+        for document_type in sorted(breakdown[strategy]):
+            summary = breakdown[strategy][document_type]
+            lines.append(
+                f"| {strategy} | {document_type} | {summary.get('count', 0)} | "
+                f"{_lookup_ir(summary, 'recall@5'):.3f} | "
+                f"{_lookup_evidence(summary, 'evidence_recall@5'):.3f} | "
+                f"{_lookup_evidence(summary, 'evidence_mrr@5'):.3f} | "
+                f"{_lookup_evidence(summary, 'evidence_text_coverage@5'):.3f} | "
+                f"{summary.get('performance', {}).get('p95_ms', 0)} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
 def _md_conclusion(slices: list[dict]) -> str:
     if not slices:
         return "_无数据_\n"
@@ -330,17 +401,15 @@ def _md_conclusion(slices: list[dict]) -> str:
     cheap_sum = cheapest.get("summary", {})
     parts = [
         f"- **质量最优**：`{best.get('strategy')}`（{metric}={_lookup(best_sum, metric):.2f}）",
-        f"- **延迟最低**：`{fastest.get('strategy')}`"
-        f"（p95={fast_sum.get('performance',{}).get('p95_ms',0)}ms）",
-        f"- **成本最低**：`{cheapest.get('strategy')}`"
-        f"（{cheap_sum.get('cost',{}).get('total',0)} tokens）",
+        f"- **延迟最低**：`{fastest.get('strategy')}`（p95={fast_sum.get('performance', {}).get('p95_ms', 0)}ms）",
+        f"- **成本最低**：`{cheapest.get('strategy')}`（{cheap_sum.get('cost', {}).get('total', 0)} tokens）",
     ]
     # Flag failing metrics
     fails: list[str] = []
     for s in slices:
         for m, _ in MATRIX_METRICS:
             if gate(m, _lookup(s.get("summary", {}), m)) == "FAIL":
-                fails.append(f"`{s.get('strategy')}`/{m}={_lookup(s.get('summary',{}),m):.2f}")
+                fails.append(f"`{s.get('strategy')}`/{m}={_lookup(s.get('summary', {}), m):.2f}")
     if fails:
         parts.append(f"- **未达标项**：{', '.join(fails)}")
     return "\n".join(parts) + "\n"
@@ -355,8 +424,10 @@ def _md_provenance(slices: list[dict]) -> str:
     """
     if not slices:
         return "_无切片数据_\n"
-    lines = ["| 策略 | git_sha | dirty | 生成模型 | embedding | rerank | 裁判模型 | 运行时间 |",
-             "|---|---|---|---|---|---|---|---|"]
+    lines = [
+        "| 策略 | git_sha | dirty | 生成模型 | embedding | rerank | 裁判模型 | 运行时间 |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
     for s in slices:
         exp = s.get("experiment", {}) or {}
         mv = exp.get("model_versions", {}) or {}
@@ -376,7 +447,7 @@ def _md_provenance(slices: list[dict]) -> str:
         judge_model = jm.get("model") if jm else "-"
         ran_at = exp.get("ran_at") or "-"
         lines.append(
-            f"| {s.get('strategy','?')} | `{sha}` | {dirty} | {gen_model} | "
+            f"| {s.get('strategy', '?')} | `{sha}` | {dirty} | {gen_model} | "
             f"{emb} | {rerank} | {judge_model} | {ran_at} |"
         )
     return "\n".join(lines) + "\n"
@@ -384,6 +455,7 @@ def _md_provenance(slices: list[dict]) -> str:
 
 def render_markdown(slices: list[dict]) -> str:
     breakdown = _per_category_breakdown(slices)
+    document_type_breakdown = _per_document_type_breakdown(slices)
     judged = any(_lookup(s.get("summary", {}), "faithfulness") > 0 for s in slices)
     judge_note = ""
     if not judged:
@@ -414,19 +486,31 @@ def render_markdown(slices: list[dict]) -> str:
         "",
         _md_ir_matrix(slices),
         "",
-        "## 4. 性能与成本",
+        "## 4. 切片质量（证据级）",
+        "",
+        "> 使用稳定的文档、Element、Heading、页码和证据文本定位；不以会随重切片变化的 Chunk ID 作为真值。",
+        "",
+        _md_evidence_matrix(slices),
+        "",
+        "## 5. 性能与成本",
         "",
         _md_performance(slices),
         "",
-        "## 5. 校验层分布（answer_verification）",
+        "## 6. 校验层分布（answer_verification）",
         "",
         _md_verification(slices),
         "",
-        "## 6. 类别分解",
+        "## 7. 类别分解",
         "",
         _md_category_breakdown(breakdown),
         "",
-        "## 7. 结论与建议",
+        "## 8. 文档类型分解",
+        "",
+        "> 按 TXT、Markdown、DOCX、PDF 分组，定位格式特有的解析或切片回归。",
+        "",
+        _md_document_type_breakdown(document_type_breakdown),
+        "",
+        "## 9. 结论与建议",
         "",
         _md_conclusion(slices),
         "",
@@ -441,20 +525,27 @@ def write_csv(slices: list[dict], path: Path) -> None:
     header = ["strategy", "category", "count"]
     header += [m for m, _ in MATRIX_METRICS]
     header += [k for k, _ in IR_MATRIX_METRICS]
-    header += ["questions_with_gt", "p50_ms", "p95_ms", "tokens"]
+    header += [k for k, _ in EVIDENCE_MATRIX_METRICS]
+    header += ["questions_with_gt", "questions_with_evidence", "p50_ms", "p95_ms", "tokens"]
     rows.append(header)
     for strategy in sorted(breakdown):
         for category in sorted(breakdown[strategy]):
             s = breakdown[strategy][category]
-            rows.append([
-                strategy, category, str(s.get("count", 0)),
-                *[f"{_lookup(s, m):.3f}" for m, _ in MATRIX_METRICS],
-                *[f"{_lookup_ir(s, k):.3f}" for k, _ in IR_MATRIX_METRICS],
-                str(s.get("retrieval_ir", {}).get("questions_with_gt", 0)),
-                str(s.get("performance", {}).get("p50_ms", 0)),
-                str(s.get("performance", {}).get("p95_ms", 0)),
-                str(s.get("cost", {}).get("total", 0)),
-            ])
+            rows.append(
+                [
+                    strategy,
+                    category,
+                    str(s.get("count", 0)),
+                    *[f"{_lookup(s, m):.3f}" for m, _ in MATRIX_METRICS],
+                    *[f"{_lookup_ir(s, k):.3f}" for k, _ in IR_MATRIX_METRICS],
+                    *[f"{_lookup_evidence(s, k):.3f}" for k, _ in EVIDENCE_MATRIX_METRICS],
+                    str(s.get("retrieval_ir", {}).get("questions_with_gt", 0)),
+                    str(s.get("retrieval_evidence", {}).get("questions_with_evidence", 0)),
+                    str(s.get("performance", {}).get("p50_ms", 0)),
+                    str(s.get("performance", {}).get("p95_ms", 0)),
+                    str(s.get("cost", {}).get("total", 0)),
+                ]
+            )
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as f:
         csv.writer(f).writerows(rows)

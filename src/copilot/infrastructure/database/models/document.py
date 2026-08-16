@@ -1,3 +1,5 @@
+from typing import Any
+
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -9,7 +11,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
 
 from copilot.infrastructure.database.models.base import Base, TimestampMixin, UUIDMixin
 
@@ -42,9 +44,23 @@ class DocumentModel(Base, UUIDMixin, TimestampMixin):
     upload_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"))
     status: Mapped[str] = mapped_column(String(50), default="UPLOADING")
     version: Mapped[int] = mapped_column(Integer, default=1)
+    active_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1"
+    )
+    pending_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
 
     chunks: Mapped[list["DocumentChunkModel"]] = relationship(
+        primaryjoin=lambda: (
+            (DocumentModel.id == foreign(DocumentChunkModel.document_id))
+            & (DocumentModel.active_version == foreign(DocumentChunkModel.document_version))
+        ),
+        viewonly=True,
+    )
+    all_chunks: Mapped[list["DocumentChunkModel"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan", overlaps="chunks"
+    )
+    versions: Mapped[list["DocumentVersionModel"]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
     )
     acl_entries: Mapped[list["DocumentACLModel"]] = relationship(
@@ -64,13 +80,17 @@ class DocumentChunkModel(Base, UUIDMixin):
     __table_args__ = (
         UniqueConstraint(
             "document_id",
+            "document_version",
             "chunk_index",
-            name="uq_document_chunks_doc_index",
+            name="uq_document_chunks_doc_version_index",
         ),
         Index("ix_document_chunks_document_id", "document_id"),
     )
 
     document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.id"))
+    document_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1"
+    )
     chunk_index: Mapped[int] = mapped_column(Integer)
     chunk_text: Mapped[str] = mapped_column(Text)
     chunk_hash: Mapped[str] = mapped_column(String(64), default="")
@@ -79,9 +99,44 @@ class DocumentChunkModel(Base, UUIDMixin):
         String(36), ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True
     )
     chunk_strategy: Mapped[str] = mapped_column(String(40), default="fixed_window")
-    chunk_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
+    chunk_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
-    document: Mapped["DocumentModel"] = relationship(back_populates="chunks")
+    document: Mapped["DocumentModel"] = relationship(back_populates="all_chunks", overlaps="chunks")
+
+
+class DocumentVersionModel(Base, UUIDMixin, TimestampMixin):
+    """Versioned source metadata; content fields are never overwritten."""
+
+    __tablename__ = "document_versions"
+    __table_args__ = (
+        UniqueConstraint("document_id", "version", name="uq_document_versions_doc_version"),
+        Index("ix_document_versions_document_id", "document_id"),
+        Index("ix_document_versions_status", "status"),
+    )
+
+    document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.id"))
+    version: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(255))
+    filename: Mapped[str] = mapped_column(String(255))
+    object_key: Mapped[str] = mapped_column(String(500))
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    file_type: Mapped[str] = mapped_column(String(50))
+    document_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(50), default="UPLOADING")
+    parser_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    chunker_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    embedding_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    document: Mapped["DocumentModel"] = relationship(back_populates="versions")
+
+
+class TenantCorpusVersionModel(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "tenant_corpus_versions"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_tenant_corpus_versions_tenant"),)
+
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    corpus_version: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class DocumentACLModel(Base, UUIDMixin):

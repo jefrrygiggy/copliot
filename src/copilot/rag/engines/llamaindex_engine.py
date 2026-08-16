@@ -28,6 +28,7 @@ class LlamaIndexRAGEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> RAGResult:
@@ -40,7 +41,7 @@ class LlamaIndexRAGEngine:
             latency_budget=latency_budget,
             strategy_name=strategy_name,
         )
-        del security_context_snapshot
+        del security_context_snapshot, corpus_version
 
         trace = RAGTraceCollector(user_id=user_id, session_id=session_id, question=question, engine="llamaindex")
         start_time = time.monotonic()
@@ -80,12 +81,23 @@ class LlamaIndexRAGEngine:
                 sources.append(
                     {
                         "id": node.node.id_,
-                        "content": node.node.get_content()[:200],
+                        "content": node.node.get_content(),
                         "source": node.node.metadata.get("source", ""),
                         "score": node.score or 0.0,
                         "document_id": node.node.metadata.get("document_id", ""),
                         "title": node.node.metadata.get("title", ""),
                         "filename": node.node.metadata.get("filename", ""),
+                        "parent_chunk_id": node.node.metadata.get("parent_chunk_id", ""),
+                        "chunk_type": node.node.metadata.get("chunk_type", "child"),
+                        "chunk_strategy": node.node.metadata.get("chunk_strategy", "fixed_window"),
+                        "section_title": node.node.metadata.get("section_title", ""),
+                        "heading_path": node.node.metadata.get("heading_path", []) or [],
+                        "element_ids": node.node.metadata.get("element_ids", []) or [],
+                        "element_types": node.node.metadata.get("element_types", []) or [],
+                        "page_start": node.node.metadata.get("page_start"),
+                        "page_end": node.node.metadata.get("page_end"),
+                        "token_count": node.node.metadata.get("token_count", 0),
+                        "parser": node.node.metadata.get("parser", ""),
                     }
                 )
         finally:
@@ -124,6 +136,7 @@ class LlamaIndexRAGEngine:
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> AsyncIterator[RAGStreamEvent]:
@@ -136,7 +149,7 @@ class LlamaIndexRAGEngine:
             latency_budget=latency_budget,
             strategy_name=strategy_name,
         )
-        del security_context_snapshot
+        del security_context_snapshot, corpus_version
         trace = RAGTraceCollector(
             user_id=user_id,
             session_id=session_id,
@@ -171,12 +184,23 @@ class LlamaIndexRAGEngine:
                 sources.append(
                     {
                         "id": node.node.id_,
-                        "content": node.node.get_content()[:200],
+                        "content": node.node.get_content(),
                         "source": node.node.metadata.get("source", ""),
                         "score": node.score or 0.0,
                         "document_id": node.node.metadata.get("document_id", ""),
                         "title": node.node.metadata.get("title", ""),
                         "filename": node.node.metadata.get("filename", ""),
+                        "parent_chunk_id": node.node.metadata.get("parent_chunk_id", ""),
+                        "chunk_type": node.node.metadata.get("chunk_type", "child"),
+                        "chunk_strategy": node.node.metadata.get("chunk_strategy", "fixed_window"),
+                        "section_title": node.node.metadata.get("section_title", ""),
+                        "heading_path": node.node.metadata.get("heading_path", []) or [],
+                        "element_ids": node.node.metadata.get("element_ids", []) or [],
+                        "element_types": node.node.metadata.get("element_types", []) or [],
+                        "page_start": node.node.metadata.get("page_start"),
+                        "page_end": node.node.metadata.get("page_end"),
+                        "token_count": node.node.metadata.get("token_count", 0),
+                        "parser": node.node.metadata.get("parser", ""),
                     }
                 )
 

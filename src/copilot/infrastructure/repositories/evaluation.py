@@ -106,6 +106,10 @@ class EvaluationRepository:
                 func.avg(EvaluationRecordModel.context_precision).label("avg_context_precision"),
                 func.avg(EvaluationRecordModel.answer_relevancy).label("avg_answer_relevancy"),
                 func.avg(EvaluationRecordModel.completeness).label("avg_completeness"),
+                func.avg(EvaluationRecordModel.evidence_recall_at_k).label("avg_evidence_recall"),
+                func.avg(EvaluationRecordModel.evidence_precision_at_k).label("avg_evidence_precision"),
+                func.avg(EvaluationRecordModel.evidence_mrr).label("avg_evidence_mrr"),
+                func.avg(EvaluationRecordModel.evidence_text_coverage).label("avg_evidence_coverage"),
                 func.count(EvaluationRecordModel.id).label("total_evaluations"),
             )
         )
@@ -117,5 +121,9 @@ class EvaluationRepository:
             "context_precision": round(float(row.avg_context_precision or 0), 3),
             "answer_relevancy": round(float(row.avg_answer_relevancy or 0), 3),
             "completeness": round(float(row.avg_completeness or 0), 3),
+            "evidence_recall_at_5": round(float(row.avg_evidence_recall or 0), 3),
+            "evidence_precision_at_5": round(float(row.avg_evidence_precision or 0), 3),
+            "evidence_mrr": round(float(row.avg_evidence_mrr or 0), 3),
+            "evidence_text_coverage": round(float(row.avg_evidence_coverage or 0), 3),
             "total_evaluations": int(row.total_evaluations or 0),
         }

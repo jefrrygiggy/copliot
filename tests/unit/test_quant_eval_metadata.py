@@ -62,8 +62,8 @@ class TestExperimentMetadata:
             assert key in exp, f"missing experiment key: {key}"
 
     def test_rag_config_captures_retrieval_knobs(self, quant_eval_mod):
-        rc = quant_eval_mod._experiment_metadata("high_accuracy")["rag_config"]
-        assert rc["strategy"] == "high_accuracy"
+        rc = quant_eval_mod._experiment_metadata("deep_research")["rag_config"]
+        assert rc["strategy"] == "deep_research"
         # hybrid flag is the key ablation switch (BC-014) - must be recorded.
         assert "hybrid_retrieval_enabled" in rc
         assert "rag_corpus_version" in rc
@@ -72,8 +72,12 @@ class TestExperimentMetadata:
         assert rc["similarity_top_k"] == 40
         assert rc["rerank_top_k"] == 15
         assert rc["max_chunks_per_document"] == 2
-        assert rc["chunk_size"] == 400
-        assert rc["chunk_overlap"] == 60
+        assert rc["chunk_strategy"] == "heading_aware_parent_child"
+        assert rc["parent_max_tokens"] == 1000
+        assert rc["child_target_tokens"] == 360
+        assert rc["child_hard_max_tokens"] == 480
+        assert rc["chunk_overlap_tokens"] == 60
+        assert rc["chunk_tokenizer"] == "BAAI/bge-large-zh-v1.5"
 
     def test_dataset_provenance_pins_same_35_questions(self, quant_eval_mod):
         dataset = quant_eval_mod._experiment_metadata("standard")["dataset"]

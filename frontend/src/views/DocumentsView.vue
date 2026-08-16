@@ -101,6 +101,12 @@ async function retry(doc: DocumentItem): Promise<void> {
   catch (cause) { notify("error", getErrorMessage(cause, t("common.failed"))); }
 }
 
+async function reprocess(doc: DocumentItem): Promise<void> {
+  if (!window.confirm(t("documents.reprocessConfirm", { name: doc.title }))) return;
+  try { await documentApi.reprocess(doc.id); notify("success", t("documents.reprocessSuccess")); await load(true); }
+  catch (cause) { notify("error", getErrorMessage(cause, t("common.failed"))); }
+}
+
 async function openAcl(doc: DocumentItem): Promise<void> {
   aclEditing.value = doc; aclLoading.value = true;
   try {
@@ -142,7 +148,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
           <tbody><tr v-for="doc in filtered" :key="doc.id">
             <td class="primary-cell"><strong><FileText :size="14" class="cell-icon" />{{ doc.title }}</strong><small>{{ doc.filename }} · {{ doc.file_type }}</small></td>
             <td>{{ formatBytes(doc.file_size) }}</td><td><StatusBadge :status="doc.status" /></td><td>{{ formatDate(doc.created_at) }}</td>
-            <td><div class="actions-cell"><button v-if="auth.isAdmin" class="button button-secondary button-sm" @click="openAcl(doc)"><ShieldCheck :size="13" />{{ t("documents.acl") }}</button><button v-if="auth.isAdmin && doc.status === 'FAILED'" class="button button-secondary button-sm" @click="retry(doc)"><RotateCcw :size="13" />{{ t("common.retry") }}</button><button v-if="auth.isAdmin" class="button button-danger button-sm button-icon" :title="t('common.delete')" @click="remove(doc)"><Trash2 :size="14" /></button><span v-else>—</span></div></td>
+            <td><div class="actions-cell"><button v-if="auth.isAdmin" class="button button-secondary button-sm" @click="openAcl(doc)"><ShieldCheck :size="13" />{{ t("documents.acl") }}</button><button v-if="auth.isAdmin && doc.status === 'FAILED'" class="button button-secondary button-sm" @click="retry(doc)"><RotateCcw :size="13" />{{ t("common.retry") }}</button><button v-if="auth.isAdmin && doc.status === 'READY'" class="button button-secondary button-sm" @click="reprocess(doc)"><RotateCcw :size="13" />{{ t("documents.reprocess") }}</button><button v-if="auth.isAdmin" class="button button-danger button-sm button-icon" :title="t('common.delete')" @click="remove(doc)"><Trash2 :size="14" /></button><span v-else>—</span></div></td>
           </tr></tbody>
         </table>
       </div>
@@ -154,7 +160,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
       <section class="modal">
         <header class="modal-header"><h2>{{ t("documents.upload") }}</h2><button class="icon-button" @click="closeModal"><X :size="18" /></button></header>
         <div class="modal-body">
-          <label class="file-picker"><input type="file" accept=".pdf,.doc,.docx,.txt,.md,.csv,.xlsx,.pptx" @change="chooseFile" /><span class="file-picker-icon"><Upload :size="22" /></span><strong>{{ selectedFile?.name || t("documents.choose") }}</strong><small>{{ selectedFile ? formatBytes(selectedFile.size) : t("documents.supported") }}</small></label>
+          <label class="file-picker"><input type="file" accept=".pdf,.docx,.txt,.md" @change="chooseFile" /><span class="file-picker-icon"><Upload :size="22" /></span><strong>{{ selectedFile?.name || t("documents.choose") }}</strong><small>{{ selectedFile ? formatBytes(selectedFile.size) : t("documents.supported") }}</small></label>
           <div class="form-field"><label>{{ t("documents.titleLabel") }} · {{ t("common.optional") }}</label><input v-model="title" class="input" :placeholder="t('documents.titlePlaceholder')" /></div>
           <div class="form-field">
             <label>{{ t("documents.visibility") }} · {{ t("documents.required") }}</label>

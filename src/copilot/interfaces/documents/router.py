@@ -24,12 +24,22 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Response,
+    UploadFile,
+)
 
 from copilot.application.audit.service import AuditLogService
 from copilot.application.document.dto import (
     ACLResponse,
     ACLUpdateRequest,
+    DocumentContentUpdateResponse,
     DocumentResponse,
     DocumentUploadResponse,
 )
@@ -41,6 +51,7 @@ from copilot.domain.document.exceptions import (
     DocumentError,
     DocumentNotFoundError,
     DocumentStatusError,
+    DocumentVersionConflictError,
     FileSignatureMismatchError,
     InvalidFileTypeError,
     OversizedFileError,
@@ -50,6 +61,27 @@ from copilot.domain.document.exceptions import (
 from copilot.interfaces.users.router import get_security_context, require_permission, require_role
 
 router = APIRouter(prefix="/documents", tags=["Document Management"])
+
+
+def _parse_if_match(value: str | None) -> int:
+    """Parse a strong/weak numeric ETag used for optimistic concurrency."""
+    if value is None:
+        raise HTTPException(
+            status_code=428,
+            detail="If-Match is required and must contain the current document version",
+        )
+    candidate = value.strip()
+    if candidate.startswith("W/"):
+        candidate = candidate[2:].strip()
+    if len(candidate) >= 2 and candidate[0] == candidate[-1] == '"':
+        candidate = candidate[1:-1]
+    try:
+        version = int(candidate)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="If-Match must be a positive integer version") from exc
+    if version < 1:
+        raise HTTPException(status_code=400, detail="If-Match must be a positive integer version")
+    return version
 
 
 def _map_document_error(err: DocumentError) -> HTTPException:
@@ -65,6 +97,8 @@ def _map_document_error(err: DocumentError) -> HTTPException:
         return HTTPException(status_code=404, detail=str(err) or "Document not found")
     if isinstance(err, DocumentStatusError):
         return HTTPException(status_code=409, detail=str(err) or "Illegal status transition")
+    if isinstance(err, DocumentVersionConflictError):
+        return HTTPException(status_code=409, detail=str(err) or "Document version conflict")
     if isinstance(err, (InvalidFileTypeError, OversizedFileError, FileSignatureMismatchError)):
         return HTTPException(status_code=400, detail=str(err) or "Invalid file")
     if isinstance(err, (StorageError, PublishError)):
@@ -168,6 +202,9 @@ async def list_documents(
             file_size=d.file_size,
             file_type=d.file_type,
             status=d.status,
+            version=d.version,
+            active_version=d.active_version,
+            pending_version=d.pending_version,
             created_at=str(d.created_at) if d.created_at else None,
         )
         for d in docs
@@ -177,6 +214,7 @@ async def list_documents(
 @router.get("/{document_id}", response_model=DocumentResponse)
 async def get_document(
     document_id: str,
+    response: Response,
     ctx: Annotated[SecurityContext, Depends(get_security_context)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
 ) -> DocumentResponse:
@@ -186,6 +224,7 @@ async def get_document(
         doc = await service.get_for_principal(document_id, ctx=ctx)
     except DocumentNotFoundError as err:
         raise HTTPException(status_code=404, detail="Document not found") from err
+    response.headers["ETag"] = f'"{doc.version}"'
     return DocumentResponse(
         id=str(doc.id),
         title=doc.title,
@@ -193,6 +232,73 @@ async def get_document(
         file_size=doc.file_size,
         file_type=doc.file_type,
         status=doc.status,
+        version=doc.version,
+        active_version=doc.active_version,
+        pending_version=doc.pending_version,
+    )
+
+
+@router.put("/{document_id}/content", response_model=DocumentContentUpdateResponse)
+async def replace_document_content(
+    document_id: str,
+    response: Response,
+    ctx: Annotated[SecurityContext, Depends(require_permission("document:write"))],
+    file: Annotated[UploadFile, File()],
+    uow: Annotated[UnitOfWork, Depends(get_uow)],
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+    title: Annotated[str | None, Form()] = None,
+) -> DocumentContentUpdateResponse:
+    """Replace source bytes while keeping the same logical document id.
+
+    The full updated file is accepted, but processing is side-by-side: the
+    current active version keeps serving queries until parse/embed/index of the
+    pending version succeeds. ``If-Match`` closes concurrent lost updates.
+    """
+    from copilot.application.document.validation import BoundedReader
+    from copilot.config import settings
+
+    expected_version = _parse_if_match(if_match)
+    reader = BoundedReader(file.file, limit=settings.MAX_UPLOAD_BYTES)
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = reader.read(64 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OversizedFileError as err:
+        raise HTTPException(
+            status_code=413, detail=str(err) or "File exceeds the upload limit"
+        ) from err
+
+    service = DocumentService(uow)
+    try:
+        doc, changed = await service.replace_content(
+            ctx,
+            document_id,
+            expected_version=expected_version,
+            filename=file.filename or "unknown",
+            data=b"".join(chunks),
+            content_type=file.content_type or "",
+            title=title,
+        )
+        await AuditLogService(uow.session).record(
+            "content_update",
+            "document",
+            user_id=ctx.user_id,
+            resource_id=document_id,
+        )
+    except DocumentError as err:
+        raise _map_document_error(err) from err
+    await uow.commit()
+    response.headers["ETag"] = f'"{doc.version}"'
+    return DocumentContentUpdateResponse(
+        document_id=str(doc.id),
+        version=doc.version,
+        active_version=doc.active_version,
+        pending_version=doc.pending_version,
+        status="PROCESSING" if changed else doc.status,
+        changed=changed,
     )
 
 
@@ -296,3 +402,30 @@ async def retry_document(
         ) from err
     await uow.commit()
     return {"status": "retried", "retry_count": doc.retry_count or 0}
+
+
+@router.post("/{document_id}/reprocess")
+async def reprocess_document(
+    document_id: str,
+    actor_id: Annotated[str, Depends(require_role("ADMIN"))],
+    uow: Annotated[UnitOfWork, Depends(get_uow)],
+) -> dict[str, Any]:
+    """Rebuild a READY/FAILED document from its existing MinIO object."""
+    service = DocumentService(uow)
+    try:
+        doc = await service.reprocess(document_id)
+        await AuditLogService(uow.session).record(
+            "reprocess", "document", user_id=actor_id, resource_id=str(doc.id)
+        )
+    except DocumentNotFoundError as err:
+        raise HTTPException(status_code=404, detail="Document not found") from err
+    except DocumentStatusError as err:
+        raise HTTPException(
+            status_code=409, detail=str(err) or "Document cannot be reprocessed"
+        ) from err
+    except PublishError as err:
+        raise HTTPException(
+            status_code=503, detail=str(err) or "Transient publish failure"
+        ) from err
+    await uow.commit()
+    return {"status": "reprocessing", "version": doc.version}

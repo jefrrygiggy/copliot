@@ -213,8 +213,8 @@ class TestZipBombGuard:
         """An archive (zip-based office type) with more than the member-count
         cap is rejected before storage / DB (zip-bomb guard).
 
-        ``.docx`` / ``.xlsx`` / ``.pptx`` are zip containers, so the zip-bomb
-        guard must inspect them. We send a .docx whose underlying zip has far
+        ``.docx`` is a zip container, so the zip-bomb guard must inspect it.
+        We send a .docx whose underlying zip has far
         too many members; the guard rejects it before any storage write.
         """
         ctx = _ctx()
@@ -264,11 +264,11 @@ class TestZipBombGuard:
         with pytest.raises((OversizedFileError, FileSignatureMismatchError, InvalidFileTypeError)):
             await service.upload(
                 ctx,
-                "bomb.xlsx",
+                "bomb.docx",
                 bomb,
                 content_type=(
                     "application/vnd.openxmlformats-officedocument."
-                    "spreadsheetml.sheet"
+                    "wordprocessingml.document"
                 ),
             )
 

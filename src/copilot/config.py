@@ -60,13 +60,17 @@ class Settings(BaseSettings):
     # is left intact and migratable. ``MIGRATE_MILVUS_V2`` gates reindexing.
     LLAMAINDEX_MILVUS_COLLECTION: str = "document_chunks_v2"
 
-    # Hierarchical semantic-aware chunking. Only child chunks are embedded and
-    # retrieved; their parent text is expanded after reranking for richer LLM
-    # context without diluting retrieval precision.
-    CHUNKING_STRATEGY: str = "parent_child_semantic"
-    PARENT_CHUNK_SIZE: int = 1200
-    CHILD_CHUNK_SIZE: int = 400
+    # Structure-first, tokenizer-aware chunking. Headings/paragraphs/lists/
+    # tables are preserved as elements; only an oversized atomic element is
+    # split with overlap. Child chunks stay below BGE's 512-token input limit
+    # and are embedded, while larger parent chunks are MySQL-only context.
+    CHUNKING_STRATEGY: str = "heading_aware_parent_child"
+    PARENT_CHUNK_SIZE: int = 1000
+    CHILD_CHUNK_SIZE: int = 360
+    CHILD_CHUNK_HARD_MAX: int = 480
     CHILD_CHUNK_OVERLAP: int = 60
+    PDF_LAYOUT_PARSER_ENABLED: bool = True
+    CHUNK_TOKENIZER: str = "BAAI/bge-large-zh-v1.5"
     SEMANTIC_BOUNDARY_THRESHOLD: float = 0.12
     SEMANTIC_MIN_CHUNK_SIZE: int = 240
 
@@ -130,9 +134,7 @@ class Settings(BaseSettings):
     # Comma-separated readiness components that must report ``ok`` before the
     # pod receives traffic. Model probes validate configuration/client wiring
     # without running paid inference; MinIO is actively probed.
-    READINESS_REQUIRED_COMPONENTS: str = (
-        "mysql,redis,milvus,rabbitmq,minio,llm,embedding,reranker"
-    )
+    READINESS_REQUIRED_COMPONENTS: str = "mysql,redis,milvus,rabbitmq,minio,llm,embedding,reranker"
 
     # Embedding/rerank provider selection. ``dashscope`` is the default and
     # serves both via Alibaba DashScope (OpenAI-compatible embeddings + native
@@ -179,10 +181,7 @@ class Settings(BaseSettings):
     # Allowed CORS origins for the browser frontend (comma-separated). With
     # allow_credentials=True the browser rejects wildcard origins, so each
     # allowed origin must be explicit.
-    CORS_ORIGINS: str = (
-        "http://localhost:5173,http://127.0.0.1:5173,"
-        "http://localhost:3000,http://127.0.0.1:3000"
-    )
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
 
     # Self-registration gate. When false (default) POST /auth/register returns
     # 403 - user provisioning is admin-only via the RBAC user-management API.

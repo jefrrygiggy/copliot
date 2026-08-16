@@ -5,6 +5,12 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from copilot.application.evaluation.chunk_metrics import (
+    evidence_mrr_at_k,
+    evidence_precision_at_k,
+    evidence_recall_at_k,
+    evidence_text_coverage_at_k,
+)
 from copilot.application.evaluation.llm_judge import LLMJudge
 from copilot.infrastructure.database.models.evaluation import (
     EvaluationDatasetModel,
@@ -26,6 +32,7 @@ class EvaluationService:
         ground_truth: str,
         expected_documents: list[dict],
         *,
+        expected_evidence: list[dict] | None = None,
         tenant_id: str | None = None,
         category: str = "general",
     ) -> EvaluationDatasetModel:
@@ -34,6 +41,7 @@ class EvaluationService:
             question=question,
             ground_truth=ground_truth,
             expected_documents=expected_documents,
+            expected_evidence=expected_evidence or [],
             tenant_id=tenant_id,
             category=category,
         )
@@ -139,6 +147,11 @@ class EvaluationService:
             # Step 2: Compute deterministic retrieval metrics
             recall = self._calc_recall(sources, ds.expected_documents or [])
             mrr = self._calc_mrr(sources, ds.expected_documents or [])
+            expected_evidence = ds.expected_evidence or []
+            evidence_recall = evidence_recall_at_k(sources, expected_evidence, 5)
+            evidence_precision = evidence_precision_at_k(sources, expected_evidence, 5)
+            evidence_mrr = evidence_mrr_at_k(sources, expected_evidence, 5)
+            evidence_coverage = evidence_text_coverage_at_k(sources, expected_evidence, 5)
 
             # Step 3: Run LLM-as-judge (with fallback)
             judge_scores, judge_reasoning, llm_scores_raw = await self._run_llm_judge(
@@ -158,6 +171,10 @@ class EvaluationService:
                 context_precision=judge_scores["context_precision"],
                 answer_relevancy=judge_scores["answer_relevancy"],
                 completeness=judge_scores["completeness"],
+                evidence_recall_at_k=evidence_recall,
+                evidence_precision_at_k=evidence_precision,
+                evidence_mrr=evidence_mrr,
+                evidence_text_coverage=evidence_coverage,
                 judge_reasoning=judge_reasoning,
                 llm_judge_scores=llm_scores_raw,
                 knowledge_gap_id=knowledge_gap_id,

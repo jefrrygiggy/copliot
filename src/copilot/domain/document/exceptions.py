@@ -125,6 +125,39 @@ class DocumentStatusError(DocumentError):
         )
 
 
+class DocumentVersionConflictError(DocumentError):
+    """Optimistic-lock conflict while replacing document content.
+
+    ``expected_version`` is the latest version supplied by the caller (HTTP
+    ``If-Match``); ``actual_version`` is the current ETag/latest version when it
+    is known.  The error is intentionally non-retryable without first
+    refreshing the document, because blindly replaying stale bytes could
+    overwrite a newer edit.
+    """
+
+    retryable = False
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        expected_version: int,
+        actual_version: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+
+    def __str__(self) -> str:  # pragma: no cover - cosmetic
+        if self.message:
+            return self.message
+        actual = "unknown" if self.actual_version is None else str(self.actual_version)
+        return (
+            "Document version conflict: "
+            f"expected version {self.expected_version}, actual {actual}"
+        )
+
+
 class PublishError(DocumentError):
     """Failed to publish a processing message to the message queue.
 

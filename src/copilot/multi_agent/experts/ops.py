@@ -16,6 +16,7 @@ from copilot.agent.tools.registry import ToolRegistry
 from copilot.application.agent.approval_service import compute_param_hash
 from copilot.domain.auth.value_objects import SecurityContext
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
+from copilot.multi_agent.capabilities import OPS_TOOL_NAMES
 from copilot.multi_agent.state import AgentOutput
 
 OPS_PARSE_PROMPT = """根据任务描述，选择工具并解析参数。
@@ -33,7 +34,7 @@ class OpsAgent:
         self.llm = get_chat_llm(temperature=0)
         self.executor = ToolExecutor()
 
-    async def __call__(self, state: dict[str, Any]) -> Command:
+    async def __call__(self, state: dict[str, Any]) -> Command[Any]:
         plan = state["plan"]
         step_idx = state["current_step"]
         task = plan["steps"][step_idx]["task"]
@@ -41,7 +42,11 @@ class OpsAgent:
 
         # 解析工具调用
         register_builtin_tools()
-        tools = ToolRegistry.list_tools()
+        tools = [
+            tool
+            for tool in ToolRegistry.list_tools()
+            if tool["name"] in OPS_TOOL_NAMES
+        ]
         tool_list = "\n".join(f"- {t['name']}: {t['description']}" for t in tools)
         try:
             resp = await self.llm.ainvoke(
@@ -64,11 +69,33 @@ class OpsAgent:
 
         tool_name = action.get("tool_name", "")
         if not tool_name:
-            output = {"agent": "ops", "task": task, "result": {},
-                      "summary": f"无法确定执行哪个工具：{task}", "success": False,
-                      "step_index": step_idx}
+            output: AgentOutput = {
+                "agent": "ops",
+                "task": task,
+                "result": {},
+                "summary": f"无法确定执行哪个工具：{task}",
+                "success": False,
+                "step_index": step_idx,
+            }
             return Command(goto="supervisor",
                            update={"agent_outputs": [output], "handoff_count": 1})
+
+        if tool_name not in OPS_TOOL_NAMES:
+            output = {
+                "agent": "ops",
+                "task": task,
+                "result": {
+                    "error": "capability_boundary_violation",
+                    "requested_tool": tool_name,
+                },
+                "summary": f"拒绝执行超出 Knowledge Ops 边界的工具：{tool_name}",
+                "success": False,
+                "step_index": step_idx,
+            }
+            return Command(
+                goto="supervisor",
+                update={"agent_outputs": [output], "handoff_count": 1},
+            )
 
         parameters = action.get("parameters", {})
         tool = ToolRegistry.get(tool_name)
@@ -110,9 +137,20 @@ class OpsAgent:
         result = await self.executor.execute(tool_name, parameters, user_id, ctx=ctx)
         summary = (f"已执行 {tool_name}：成功" if result.success
                    else f"执行 {tool_name} 失败：{result.error}")
-        output: AgentOutput = {
+        result_payload = result.data if result.success else {"error": result.error}
+        output = {
             "agent": "ops", "task": task,
-            "result": result.data if result.success else {"error": result.error},
+            "result": {
+                "operation": {
+                    "tool_name": tool_name,
+                    "risk_level": (
+                        tool.spec.risk_level.value if tool is not None else "unknown"
+                    ),
+                    "parameter_hash": compute_param_hash(parameters),
+                    "status": "succeeded" if result.success else "failed",
+                },
+                "data": result_payload,
+            },
             "summary": summary, "success": result.success,
             "step_index": step_idx,
         }

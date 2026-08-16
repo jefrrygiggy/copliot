@@ -31,13 +31,13 @@ Phase-3 hardening makes the parse handler at-least-once + idempotent:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from copilot.config import settings
-from copilot.domain.document.entities import DocumentStatus
 from copilot.infrastructure.database.connection import async_session_factory
 from copilot.infrastructure.database.models.document import DocumentChunkModel
 from copilot.infrastructure.rabbitmq.worker_runtime import (
@@ -45,7 +45,12 @@ from copilot.infrastructure.rabbitmq.worker_runtime import (
     OutboxRepositoryPort,
     build_next_event,
     build_outbox_repo,
+    call_failure_marker,
+    delete_chunks_for_version,
+    is_version_processable,
+    mark_pending_version_failed,
     parse_envelope,
+    record_processed_event,
 )
 
 if TYPE_CHECKING:
@@ -90,7 +95,13 @@ class DocumentParseConsumer:
         # fresh-session FAILED transition. Injectable so tests do not need a
         # real DocumentRepository bound to the fake session.
         self._failure_marker = failure_marker or (
-            lambda document_id: _mark_failed(self._session_factory, document_id)
+            lambda document_id, document_version, error=None: mark_pending_version_failed(
+                self._session_factory,
+                self._document_repo_factory,
+                document_id,
+                document_version,
+                error,
+            )
         )
 
     # ------------------------------------------------------------------
@@ -150,8 +161,12 @@ class DocumentParseConsumer:
             try:
                 # 1) Dedup: record this event in the SAME transaction. A
                 # duplicate redelivery returns False -> ack without re-doing work.
-                newly_recorded = await outbox.record_processed_event(
-                    event_id, document_id, "document.parse"
+                newly_recorded = await record_processed_event(
+                    outbox,
+                    event_id,
+                    document_id,
+                    "document.parse",
+                    event_version,
                 )
                 if not newly_recorded:
                     logger.info(
@@ -163,10 +178,9 @@ class DocumentParseConsumer:
 
                 # 2) Stale-version guard: reject a redelivery whose version is
                 # older than the current document version. Ack without mutation.
-                if await outbox.is_stale_event(document_id, event_version):
+                if not await is_version_processable(repo, outbox, document_id, event_version):
                     logger.warning(
-                        "stale event event_id=%s document_id=%s event_version=%s; "
-                        "ack without mutation",
+                        "non-pending event event_id=%s document_id=%s event_version=%s; ack without mutation",
                         event_id,
                         document_id,
                         event_version,
@@ -179,20 +193,30 @@ class DocumentParseConsumer:
                 file_bytes = await storage.download(object_key)
 
                 from copilot.application.document.chunker import build_chunk_specs
-                from copilot.application.document.parsers import extract_text
+                from copilot.application.document.parsers import extract_document
 
-                text = await extract_text(file_bytes, file_type)
-                specs = build_chunk_specs(
-                    text,
+                structured_document = await extract_document(
+                    file_bytes,
+                    file_type,
+                    prefer_pdf_layout=settings.PDF_LAYOUT_PARSER_ENABLED,
+                )
+                # Tokenization (and first-use tokenizer loading) is CPU/blocking
+                # work.  Keep it off the consumer event loop so one large
+                # document cannot stall RabbitMQ heartbeats or other handlers.
+                specs = await asyncio.to_thread(
+                    build_chunk_specs,
+                    structured_document,
                     strategy=settings.CHUNKING_STRATEGY,
                     parent_size=settings.PARENT_CHUNK_SIZE,
                     child_size=settings.CHILD_CHUNK_SIZE,
                     child_overlap=settings.CHILD_CHUNK_OVERLAP,
                     semantic_threshold=settings.SEMANTIC_BOUNDARY_THRESHOLD,
                     semantic_min_size=settings.SEMANTIC_MIN_CHUNK_SIZE,
+                    hard_max_tokens=settings.CHILD_CHUNK_HARD_MAX,
+                    tokenizer_name=settings.CHUNK_TOKENIZER,
                 )
 
-                await repo.delete_chunks(document_id)
+                await delete_chunks_for_version(repo, document_id, event_version)
                 chunk_ids = [str(uuid4()) for _ in specs]
                 parent_ids = {
                     spec.parent_group: chunk_ids[index]
@@ -205,13 +229,11 @@ class DocumentParseConsumer:
                         document_id=document_id,
                         chunk_index=index,
                         chunk_text=spec.text,
-                        chunk_hash=hashlib.sha256(
-                            spec.text.encode("utf-8")
-                        ).hexdigest(),
+                        chunk_hash=hashlib.sha256(spec.text.encode("utf-8")).hexdigest(),
                         chunk_type=spec.chunk_type,
                         parent_chunk_id=(
                             parent_ids.get(spec.parent_group)
-                            if spec.chunk_type == "child"
+                            if spec.chunk_type == "child" and spec.parent_group is not None
                             else None
                         ),
                         chunk_strategy=spec.strategy,
@@ -219,6 +241,11 @@ class DocumentParseConsumer:
                     )
                     for index, spec in enumerate(specs)
                 ]
+                # The attribute is mapped by the versioned schema.  Assigning
+                # it dynamically is harmless during a rolling v1 deployment
+                # and lets compatible repository fakes retain version scope.
+                for chunk in chunks:
+                    chunk.document_version = event_version
                 if chunks:
                     await repo.add_chunks(chunks)
 
@@ -229,15 +256,19 @@ class DocumentParseConsumer:
                 # 5) Transactional next stage: append a NEW outbox event for
                 # document.embed inside the SAME transaction. NEVER publish
                 # directly to the broker (closes the dual-write gap).
+                # A cancellation/failure can land while parsing runs.  Do not
+                # leave chunks or enqueue a late next-stage event in that case.
+                if not await is_version_processable(repo, outbox, document_id, event_version):
+                    await session.rollback()
+                    return
+
                 embed_event = build_next_event(
                     document_id=document_id,
                     document_version=event_version,
                     event_type="document.embed",
                     correlation_id=correlation_id,
                     payload={
-                        "chunk_ids": [
-                            str(c.id) for c in chunks if c.chunk_type == "child"
-                        ],
+                        "chunk_ids": [str(c.id) for c in chunks if c.chunk_type == "child"],
                         "chunk_strategy": settings.CHUNKING_STRATEGY,
                     },
                 )
@@ -250,35 +281,31 @@ class DocumentParseConsumer:
                     document_id,
                     len(chunks),
                 )
-            except Exception:
-                logger.exception(
-                    "parse failed event_id=%s document_id=%s", event_id, document_id
-                )
+            except Exception as exc:
+                logger.exception("parse failed event_id=%s document_id=%s", event_id, document_id)
                 await session.rollback()
                 # Mark FAILED via the guarded transition on a FRESH session so
                 # the failure is durable even if the work transaction rolled back.
-                await self._failure_marker(document_id)
+                await call_failure_marker(
+                    self._failure_marker, document_id, event_version, exc
+                )
                 raise
 
 
 async def _mark_failed(
-    session_factory: async_sessionmaker[Any], document_id: str
+    session_factory: async_sessionmaker[Any],
+    document_id: str,
+    document_version: int = 1,
+    error: str | None = None,
 ) -> None:
-    """Transition the document to FAILED on a fresh session.
-
-    Used in the except branch after the work transaction rolled back, so the
-    failure is durable. Swallows transition errors (e.g. already DELETED) -
-    the originating exception is re-raised by the caller regardless.
-    """
-    try:
-        async with session_factory() as session:
-            repo = _document_repo(session)
-            await repo.update_status_transitioned(document_id, DocumentStatus.FAILED)
-            await session.commit()
-    except Exception:  # noqa: BLE001 - failure-marking must not mask the cause
-        logger.warning(
-            "could not mark document %s FAILED after parse failure", document_id
-        )
+    """Backward-compatible, version-guarded failure marker."""
+    await mark_pending_version_failed(
+        session_factory,
+        _document_repo,
+        document_id,
+        document_version,
+        error,
+    )
 
 
 def _document_repo(session: Any) -> Any:

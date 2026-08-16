@@ -16,6 +16,7 @@ from llama_index.core.schema import NodeRelationship
 from copilot.infrastructure.llamaindex.ingest import (
     build_text_nodes,
     delete_document_from_stores,
+    delete_document_version_from_stores,
     ingest_nodes,
 )
 
@@ -40,6 +41,7 @@ class _Chunk:
         self.chunk_text = chunk_text
         self.chunk_index = chunk_index
         self.chunk_hash = chunk_hash
+        self.document_version = 3
 
 
 class _Document:
@@ -99,6 +101,7 @@ class TestBuildTextNodes:
         assert md["chunk_index"] == 0
         assert isinstance(md["chunk_index"], int)
         assert md["chunk_hash"] == "hash-abc"
+        assert md["document_version"] == 3
 
         # CRITICAL: document_id must NOT live in metadata - it is derived from
         # the SOURCE relationship (ref_doc_id). Putting it in metadata would be
@@ -224,3 +227,27 @@ class TestDeleteDocumentFromStores:
             await delete_document_from_stores("doc-42")
 
         milvus_vs.adelete.assert_awaited_once()
+
+    async def test_version_delete_only_removes_matching_primary_keys(self) -> None:
+        milvus_vs = MagicMock()
+        milvus_vs.collection_name = "chunks_v2"
+        milvus_vs.aclient.query = AsyncMock(return_value=[{"id": "c1"}, {"id": "c2"}])
+        milvus_vs.aclient.delete = AsyncMock()
+        milvus_vs.adelete = AsyncMock()
+
+        with patch(
+            "copilot.infrastructure.llamaindex.ingest.get_milvus_vector_store",
+            return_value=milvus_vs,
+        ):
+            await delete_document_version_from_stores("doc-42", 3)
+
+        milvus_vs.adelete.assert_not_awaited()
+        milvus_vs.aclient.query.assert_awaited_once_with(
+            collection_name="chunks_v2",
+            filter='document_id == "doc-42" and document_version == 3',
+            output_fields=["id"],
+        )
+        milvus_vs.aclient.delete.assert_awaited_once_with(
+            collection_name="chunks_v2",
+            pks=["c1", "c2"],
+        )

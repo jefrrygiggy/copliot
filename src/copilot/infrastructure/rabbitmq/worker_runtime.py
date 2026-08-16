@@ -110,6 +110,188 @@ class OutboxRepositoryPort(Protocol):
     async def is_stale_event(self, document_id: str, event_version: int) -> bool: ...
 
 
+async def record_processed_event(
+    outbox: OutboxRepositoryPort,
+    event_id: str,
+    document_id: str,
+    event_type: str,
+    document_version: int,
+) -> bool:
+    """Record the dedup fence, preserving the version when the adapter can."""
+    versioned = getattr(outbox, "record_processed_event_with_version", None)
+    if versioned is not None:
+        return bool(await versioned(event_id, document_id, event_type, document_version))
+    return bool(await outbox.record_processed_event(event_id, document_id, event_type))
+
+
+async def is_version_processable(
+    repo: Any,
+    outbox: OutboxRepositoryPort,
+    document_id: str,
+    document_version: int,
+) -> bool:
+    """Return whether an event still owns the document's pending version.
+
+    The legacy stale-event check is retained only for the original v1 schema.
+    A later version must never fall back to document-wide operations.
+    """
+    processable = getattr(repo, "is_version_processable", None)
+    if processable is not None:
+        if not await processable(document_id, document_version):
+            return False
+        get_version = getattr(repo, "get_version", None)
+        if get_version is not None:
+            version = await get_version(document_id, document_version)
+            if version is None:
+                return False
+            status = str(getattr(version, "status", "")).upper()
+            if status in {"FAILED", "CANCELLED", "INDEXED", "READY", "DELETED"}:
+                return False
+        return True
+    if int(document_version) != 1:
+        return False
+    return not await outbox.is_stale_event(document_id, document_version)
+
+
+async def delete_chunks_for_version(repo: Any, document_id: str, document_version: int) -> None:
+    """Delete only one pending version's chunks, with a v1 compatibility path."""
+    delete_chunks = repo.delete_chunks
+    try:
+        await delete_chunks(document_id, document_version=document_version)
+    except TypeError as exc:
+        if int(document_version) != 1 or "document_version" not in str(exc):
+            raise
+        await delete_chunks(document_id)
+
+
+def validate_version_chunks(
+    chunks: list[Any], document_id: str, document_version: int
+) -> list[Any]:
+    """Fail closed when an event names another document/version's chunks."""
+    for chunk in chunks:
+        if str(getattr(chunk, "document_id", "")) != str(document_id):
+            raise ValueError(
+                f"chunk {getattr(chunk, 'id', '<unknown>')} does not belong to document {document_id}"
+            )
+        chunk_version = getattr(chunk, "document_version", getattr(chunk, "version", None))
+        if chunk_version is None:
+            if int(document_version) == 1:
+                continue
+            raise ValueError(f"chunk {getattr(chunk, 'id', '<unknown>')} has no document version")
+        if int(chunk_version) != int(document_version):
+            raise ValueError(
+                f"chunk {getattr(chunk, 'id', '<unknown>')} belongs to version {chunk_version}, "
+                f"not {document_version}"
+            )
+    return chunks
+
+
+async def get_chunks_for_version(
+    repo: Any,
+    document_id: str,
+    document_version: int,
+    chunk_ids: list[str],
+) -> list[Any]:
+    """Load and verify the exact chunk set carried by a pipeline event."""
+    if chunk_ids:
+        chunks = list(await repo.get_chunks_by_ids(chunk_ids))
+        if len(chunks) != len(set(chunk_ids)):
+            raise ValueError("event chunk_ids do not resolve to one complete chunk set")
+    else:
+        versioned = getattr(repo, "get_chunks_for_version", None)
+        if versioned is not None:
+            chunks = list(await versioned(document_id, document_version))
+        elif int(document_version) == 1:
+            chunks = list(await repo.get_chunks(document_id))
+        else:
+            raise RuntimeError("repository does not support version-scoped chunk reads")
+    return validate_version_chunks(chunks, document_id, document_version)
+
+
+async def update_version_status(
+    repo: Any,
+    document_id: str,
+    document_version: int,
+    status: Any,
+    *,
+    error: str | None = None,
+) -> None:
+    """Update a pending version, never the active document, when supported."""
+    versioned = getattr(repo, "update_version_status", None)
+    if versioned is None:
+        # Repository releases prior to the port rename exposed the identical
+        # operation as ``set_version_status``.
+        versioned = getattr(repo, "set_version_status", None)
+    if versioned is not None:
+        await versioned(document_id, document_version, status, error=error)
+        return
+    if int(document_version) != 1:
+        raise RuntimeError("repository does not support version-scoped status updates")
+    await repo.update_status_transitioned(document_id, status)
+
+
+async def activate_version(repo: Any, document_id: str, document_version: int) -> None:
+    """Atomically activate an indexed version, with initial-v1 compatibility."""
+    activate = getattr(repo, "activate_version", None)
+    if activate is not None:
+        # Activation copies snapshot status to the document projection. Keep
+        # this status write and the pointer swap in the consumer transaction.
+        await update_version_status(repo, document_id, document_version, "INDEXED")
+        await activate(document_id, document_version)
+        return
+    if int(document_version) != 1:
+        raise RuntimeError("repository does not support atomic version activation")
+    await repo.update_status_transitioned(document_id, "INDEXED")
+
+
+async def mark_pending_version_failed(
+    session_factory: Any,
+    document_repo_factory: Any,
+    document_id: str,
+    document_version: int,
+    error: str | None = None,
+) -> None:
+    """Durably fail only the still-current pending version on a fresh session."""
+    try:
+        async with session_factory() as session:
+            repo = document_repo_factory(session)
+            processable = getattr(repo, "is_version_processable", None)
+            if processable is not None:
+                if not await processable(document_id, document_version):
+                    await session.commit()
+                    return
+                await update_version_status(
+                    repo, document_id, document_version, "FAILED", error=error
+                )
+            elif int(document_version) == 1:
+                await repo.update_status_transitioned(document_id, "FAILED")
+            await session.commit()
+    except Exception:  # noqa: BLE001 - failure marking must not mask the cause
+        logger.warning(
+            "could not mark pending document %s version %s FAILED",
+            document_id,
+            document_version,
+        )
+
+
+async def call_failure_marker(
+    marker: Any,
+    document_id: str,
+    document_version: int,
+    error: BaseException,
+) -> None:
+    """Invoke a version-aware marker or an old one-argument test fake."""
+    import inspect
+
+    parameters = inspect.signature(marker).parameters
+    if len(parameters) >= 3:
+        await marker(document_id, document_version, str(error))
+    elif len(parameters) >= 2:
+        await marker(document_id, document_version)
+    else:
+        await marker(document_id)
+
+
 def build_outbox_repo(session: AsyncSession) -> OutboxRepositoryPort:
     """Construct the concrete :class:`OutboxRepository` bound to ``session``.
 
@@ -453,11 +635,20 @@ __all__ = [
     "ConsumerRunner",
     "MessageHandler",
     "OutboxRepositoryPort",
+    "activate_version",
     "bounded_backoff_delay",
     "build_next_event",
     "build_outbox_repo",
+    "call_failure_marker",
     "declare_topology",
+    "delete_chunks_for_version",
+    "get_chunks_for_version",
+    "is_version_processable",
+    "mark_pending_version_failed",
     "parse_envelope",
+    "record_processed_event",
     "sleep_backoff",
+    "update_version_status",
     "utcnow_iso",
+    "validate_version_chunks",
 ]

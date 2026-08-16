@@ -52,7 +52,7 @@ Prometheus `/metrics`.
 | `interfaces/` | Thin FastAPI routers, authentication dependencies and HTTP middleware |
 | `rag/` | LangGraph workflow, retrieval/security/ACL/cache/context/trace and engine adapters |
 | `agent/` | Tool registry/executor and document, gap, evaluation, and knowledge tools |
-| `multi_agent/` | Complexity router, supervisor and research/ops/analyst/reviewer expert graph |
+| `multi_agent/` | Capability router, supervisor and research/ops/quality/reviewer expert graph |
 
 ## 4. HTTP Surface
 
@@ -83,15 +83,16 @@ department/role ACL editor.
 
 ### Document ingestion
 
-1. `DocumentService.upload` validates file type (`pdf`, `docx`, `txt`, `md`,
-   `xlsx`, `pptx`), computes SHA-256, stores metadata and uploads to MinIO.
+1. `DocumentService.upload` accepts only `pdf`, `docx`, `txt`, and `md`,
+   computes SHA-256, stores metadata and uploads to MinIO.
 2. The same transaction writes a `document.parse` outbox event; the dispatcher
    publishes it with broker confirms. Retries increment the document version.
-3. `DocumentParseConsumer`: download -> extract -> 400-character chunks with
-   overlap -> database chunks -> `document.embed`.
+3. `DocumentParseConsumer`: download -> type-specific cleanup (PDF layout,
+   DOCX structure, Markdown CommonMark, or TXT charset/text normalization) ->
+   parent 1200 / child 400 with overlap -> database chunks -> `document.embed`.
 4. `EmbeddingConsumer`: use Redis content-hash cache or BGE -> `document.index`.
 5. `IndexConsumer`: replace document entries in Milvus with ACL metadata; BM25 reads
-   the MySQL chunks directly, then the consumer marks the document `READY`.
+   the MySQL chunks directly, then the consumer marks the document `INDEXED`.
 6. Any consumer failure rolls back the current transaction and marks `FAILED`.
 
 ### Chat and RAG

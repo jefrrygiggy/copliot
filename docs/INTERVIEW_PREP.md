@@ -93,7 +93,7 @@ POST /api/v1/rag/query (interfaces/rag/router.py)
 上传 /documents/upload
   → DocumentService: sha256 幂等去重 → MinIO 存储 → DB(Document, status=PROCESSING)
   → RabbitMQ publish "document.parse"
-      → ParseConsumer: 下载 → extract_text(pdf/docx/...) → chunker(400/60) → DB(Chunk)
+      → ParseConsumer: 下载 → extract_document(结构树) → heading-aware token chunker → DB(Chunk)
       → publish "document.embed"
       → EmbeddingConsumer: 查 Redis embedding 缓存 → 缺失调 BGE → 回写缓存
       → publish "document.index"
@@ -141,18 +141,15 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 
 **Context Packing**（`context_builder.py:139-193`）：MMR 去重到 top_n(默认8) -> 保 MMR 顺序（不按 score 重排，历史 BC-014 修复；RRF 后 `relevance` 已可比但保序仍更稳） -> 逐 chunk 累加 token 到预算(策略 `max_context_tokens`，默认3000) -> 超 budget 计 `dropped_count` -> 生成 `[1][2]` 引用写回 metadata。token 估算：中文 1字≈1token、英文≈3char/token（粗估，诚实说）。
 
-#### 5.1.3 6 个 RAG 策略（`rag/orchestrator.py`）
+#### 5.1.3 3 个 RAG 策略（`rag/orchestrator.py`）
 
 | 策略 | retrieval_mode | multi_query | top_k 检索/重排 | verification_level | max_ctx_tokens | use_cache | 场景 |
 |---|---|---|---|---|---|---|---|
-| fast_faq | bm25_only | ✗ | 5/5 | basic | 1500 | ✓ | FAQ/定义，只走 ES |
+| fast_faq | hybrid | ✗ | 8/5 | basic | 1500 | ✓ | FAQ/低延迟预算 |
 | standard | hybrid | ✗ | 20/8 | basic | 3000 | ✓ | 默认通用 |
-| procedural | hybrid | ✓ | 25/10 | full | 4000 | ✓ | "如何/步骤"流程 |
 | deep_research | hybrid | ✓ | 40/15 | full | 6000 | ✗ | 复杂/对比，不读缓存保鲜 |
-| low_latency | hybrid | ✓ | 8/5 | none | 2000 | ✓ | 保留双路与精排，缩小召回和上下文预算 |
-| high_accuracy | hybrid_multi | ✓ | 40/15 | full | 6000 | ✗ | 最高精度多路召回 |
 
-**选择逻辑** `select_strategy`（`orchestrator.py:141-196`，纯规则零 LLM 零延迟）：显式覆盖 → latency=low→LOW_LATENCY → intent∈(chat,ambiguous)→FAST_FAQ → complexity=simple→refine_faq → complex→HIGH_ACCURACY/DEEP_RESEARCH → moderate 按关键词(compare→DEEP_RESEARCH / procedural→PROCEDURAL / definition→STANDARD / faq→FAST_FAQ) → 默认 STANDARD。
+**选择逻辑** `select_strategy`（纯规则、零额外LLM）：显式覆盖 → latency=low→FAST_FAQ → chat/ambiguous→FAST_FAQ → simple→FAQ细分 → complex/对比→DEEP_RESEARCH → 流程/定义→STANDARD → 默认STANDARD。
 
 **策略注入机制**（亮点）：StateGraph 本身策略无关，`RAGOrchestrator.to_metadata` 把策略拍平进 `state["metadata"]`，节点按需读 key，加策略不改图（开闭原则落地）。
 
@@ -180,35 +177,38 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 
 ### 5.2 多智能体（`src/copilot/multi_agent/`）
 
-**5 个节点**：Supervisor + Research/Ops/Analyst/Reviewer（`orchestrator.py:20-25`）。
+**5 种核心节点**：Supervisor + Research/Ops/Quality/Reviewer。图中额外保留旧
+`analyst` 节点，只用于恢复升级前的 Redis checkpoint。
 
 | Agent | 职责 | 复用的现有模块 |
 |---|---|---|
 | Supervisor | LLM 任务分解→Plan；按依赖派发；综合最终答案；防环 | LLM |
-| Research | 检索回答子问题 | `rag_graph` 当 subgraph（强制 intent=knowledge） |
-| Ops | 执行工具 | `ToolExecutor` + `ToolRegistry.list_tools()` |
-| Analyst | 跑评测/统计知识缺口 | `EvaluationService` + `KnowledgeGapService` |
-| Reviewer | 事实一致性校验 | `FaithfulnessCheckNode`（阈值0.8） |
+| Research | 只读检索、证据归纳、带引用回答 | `LangGraphRAGEngine` |
+| Ops | 执行明确的知识库管理操作 | `ToolExecutor` + Ops 工具白名单 |
+| Quality | 跑评测、统计知识缺口 | `EvaluationService` + `KnowledgeGapService` |
+| Reviewer | 复核已有 Research 结论，不检索新事实 | Research 的 verification / faithfulness，旧结果才补做检查 |
 
 **协作机制（LangGraph 原生，零新增依赖）**——`docs/multi_agent/MULTI_AGENT_DESIGN.md:9` 明确不引 langgraph-supervisor/AutoGen：
 - `StateGraph(MultiAgentState)` + `Command(goto=..., update=...)` 动态 handoff（`supervisor.py:105`，每个 expert 末尾 `Command(goto="supervisor")`）。
-- `interrupt()` 触发 HITL 审批门（`supervisor.py:101`），HIGH 风险 ops（删/改权限）暂停等用户确认，`resume_after_approval` 用 `Command(resume=...)` 恢复（`engine.py:85-90`）。
+- `interrupt()` 触发 HITL 审批门，HIGH 风险 Ops 暂停等待确认，`resume_after_approval` 用 `Command(resume=...)` 恢复。
 - **Supervisor 三阶段**（`supervisor.py:52-71`）：plan 为空→规划；outputs≥steps→综合；否则派发下一步。
+- Reviewer 是否执行由 Supervisor LLM 按复杂度与风险决定；代码强制 Reviewer 依赖前序 Research，简单 FAQ 不增加复核成本。
 
 **与单 agent 引擎的关系**：`MultiAgentEngine` 实现与 `LangGraphRAGEngine` 相同协议，并列，由 `get_rag_engine()` 按 `settings.RAG_ENGINE` 选（默认 langgraph）。**简单问题走快路径** `ComplexityRouter` 判 simple→直接 `rag_graph.ainvoke`，复杂才进多 agent 图（延迟成本可控）。
 
 **防环与终止**：`MAX_HANDOFFS=6` 超限兜底；依赖死锁→强制综合；LLM Plan 解析失败→降级单 research step（`supervisor.py:81-84`）。
 
 **面试话术**（设计文档 §14 原话，可直接用）：
-> "我在单 agent 基础上加了一层 Supervisor 编排：用 LangGraph 原生的 Command handoff 和 interrupt（没引重框架），实现了 Research/Ops/Analyst/Reviewer 四专家协作。Supervisor 先用 LLM 把复杂任务分解成带依赖的 Plan，按拓扑序派发，HIGH 风险操作 interrupt 人工审批，全局 6 次 handoff 防环。简单问题仍走快路径，延迟成本可控。"
+> "我在单 Agent 基础上增加 Supervisor 编排，用 LangGraph 的 Command、Send 和 interrupt 实现 Research、Knowledge Ops、Quality、Reviewer 四种能力协作。Supervisor 生成带依赖的计划并并行派发；Reviewer 只在跨文档、高风险或明确核查时由 LLM 选用，代码再校验它必须依赖 Research。Ops 使用工具白名单，高风险操作暂停审批；简单问答仍走 RAG 快路径。"
 
 ### 5.3 文档异步流水线（`application/document/` + `infrastructure/rabbitmq/`）
 
 - **RabbitMQ 拓扑**：TOPIC exchange `copilot`，3 个 durable queue：`document.parse`/`document.embed`/`document.index`，routing_key=queue 名（`publisher.py:8-31`），`RobustConnection` 自动重连。
-- **消费者链**：parse(下载→extract_text→chunker→写Chunk) → embed(查Redis缓存→缺失调BGE→回写) → index(Milvus+ES，带 ACL 字段)。每个消费者失败→status=FAILED + raise 重新入队。
-- **chunker**（`chunker.py:6-46`）：段落感知+重叠，默认 `chunk_size=400, overlap=60`（中文优化，注释说明 1000 字会捆多主题稀释召回，见 BC-008）。段落以 `\n\n` 分隔，超长段滑窗硬切，段间保留 60 字 overlap 衔接。
+- **消费者链**：parse(下载→结构化解析→Heading-aware父子切片→写Chunk) → embed(只处理child，查Redis缓存→缺失调BGE→回写) → index(LlamaIndex+Milvus；BM25查询时读MySQL child corpus)。每个消费者失败→status=FAILED，消息按At-least-once语义重投。
+- **chunker**：父块1000 Token只存MySQL；子块目标360、硬上限480，避免超过BGE 512位置；普通完整元素不Overlap，只有单个超长元素窗口切分时Overlap 60 Token。表格独立切片，超长时按行拆并重复表头。
 - **幂等上传**：`find_by_hash(user_id, document_hash)` 命中→version+1 重发 parse（`document/service.py:45-65`）。
 - **重试**：`POST /documents/{id}/retry`，仅 FAILED 且 `retry_count<3`（`documents/router.py:115-145`）。
+- **重建**：`POST /documents/{id}/reprocess`复用MinIO原对象，版本+1后重跑全管线，不需重新上传。
 
 ### 5.4 认证授权（`application/auth/service.py` + `interfaces/users/router.py`）
 
@@ -259,7 +259,7 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 
 ### 故事框架（2 分钟讲法）
 
-> 我给 RAG 系统做 6 策略×20 题量化测试，第一轮报告很糟：deep_research/high_accuracy 这类多查询策略 20/20 零召回、faithfulness=0；fast_faq/standard 召回到的全是项目技术文档而不是业务手册，答案都是"未找到"。我没急着调参，而是逐个做单题 instrumentation 定位根因，连续挖出 5 个 bug，共同主线是"两种检索源的分数量级不可比"。
+> 历史六档版本做过20题量化测试，第一轮报告很糟：多查询策略出现零召回，fast_faq/standard又召回项目技术文档而非业务手册。我没有急着调参，而是逐个做单题instrumentation定位根因，连续挖出多个Bug，共同主线是“两种检索源分数量级不可比”。当前实现已经收敛为三档，这段只能作为历史Bad Case，不能说现在仍有六档。
 
 ### BC-011（P0）：多查询路径没捕获 embedding 异常 → 0 召回
 - **现象**：deep_research/high_accuracy/procedural 20/20 零源、faithfulness=0。
@@ -366,11 +366,11 @@ A: 生成质量（faithfulness 等）无法用规则精确度量，LLM 判断更
 **Q13: 量化测试发现了什么？怎么定位的？**
 A: 见 §7 bad case。核心是"分数不可比"根因引发 rerank/packing 两处 bug，外加容错缺失、误信 LLM 判断字段、Command 并发写冲突。用单题 instrumentation 逐个定位，修复后 faithfulness 0→1.0、keyword_recall 0.11→0.77。
 
-**Q14: 6 个策略怎么选？**
-A: 纯规则零 LLM 的 `select_strategy`：显式覆盖→latency 预算→intent→complexity→关键词→默认。六档策略都保留 Milvus + BM25 和 rerank；FAQ/低延迟缩小 top-k 与上下文预算，深研/高精度启用多查询且不读缓存。策略以 metadata 注入，图本身策略无关。
+**Q14: 3 个策略怎么选？**
+A: 纯规则零LLM的`select_strategy`按显式覆盖→latency预算→intent→complexity→关键词→默认选择fast_faq、standard或deep_research。三档都保留Milvus+BM25和Rerank，主要改变TopK、缓存、上下文预算和验证强度；策略以metadata注入，图本身策略无关。
 
-**Q15: chunker 为什么 400/60？**
-A: 中文信息密度高，1000 字 chunk 会把"薪酬/五险一金/年假"多章节糊一起，向量被稀释，问年假召回到五险一金（BC-008）。400 字≈一个制度章节，embedding 能聚焦单一主题。重索引后年假查询 top1 命中"带薪假期"章节。
+**Q15: chunker 为什么360/480/1000，并且只按需Overlap？**
+A: BGE最多512位置，所以子块目标360、硬上限480，既留出标题与特殊Token空间又避免静默截断；父块1000只用于恢复完整章节上下文。Heading path和完整元素先保证语义边界，只有单个超长元素才Overlap 60 Token，避免普通块重复召回。
 
 **Q16: Clean Architecture 在这里怎么落地的？**
 A: 四层 + 四铁律——domain 纯 Python 零框架依赖；application 依赖 repository 接口；router 只做 HTTP 薄层；infra client 懒加载。加 RAG 策略不改图（开闭原则），换 LLM/向量库只动工厂。
@@ -437,7 +437,7 @@ A: ① 将进程内 BM25 做 corpus-version 级增量索引；② 将超大 ACL 
 
 **自测题**（答不上来就回去重读）：
 1. 把 LangGraph 完整流转图画出来（含 action_executor、query_understanding、answer_verification）。
-2. fast_faq 和 high_accuracy 在检索/校验/缓存上各有什么差异？
+2. fast_faq和deep_research在检索/校验/缓存上各有什么差异？
 3. 一个 HIGH 风险删除操作，从用户提问到执行审批的全链路？
 4. grounded_ratio=0.11 但 faithfulness=1.0，矛盾吗？怎么解释？
 5. Milvus cosine 和 ES BM25 为什么不能一起排序？这个坑在代码哪几处？

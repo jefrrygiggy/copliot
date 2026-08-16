@@ -28,13 +28,17 @@ from typing import TYPE_CHECKING, Any
 
 from copilot.config import settings
 from copilot.infrastructure.database.connection import async_session_factory
-from copilot.infrastructure.rabbitmq.consumers.parse import _mark_failed
 from copilot.infrastructure.rabbitmq.worker_runtime import (
     ConsumerRunner,
     OutboxRepositoryPort,
     build_next_event,
     build_outbox_repo,
+    call_failure_marker,
+    get_chunks_for_version,
+    is_version_processable,
+    mark_pending_version_failed,
     parse_envelope,
+    record_processed_event,
 )
 
 if TYPE_CHECKING:
@@ -73,7 +77,13 @@ class EmbeddingConsumer:
         self._connection_factory = connection_factory
         self._runner = runner
         self._failure_marker = failure_marker or (
-            lambda document_id: _mark_failed(self._session_factory, document_id)
+            lambda document_id, document_version, error=None: mark_pending_version_failed(
+                self._session_factory,
+                self._document_repo_factory,
+                document_id,
+                document_version,
+                error,
+            )
         )
 
     def _get_cache(self) -> Any:
@@ -132,8 +142,12 @@ class EmbeddingConsumer:
             outbox: OutboxRepositoryPort = self._outbox_repo_factory(session)
             try:
                 # 1) Dedup in the SAME transaction.
-                newly_recorded = await outbox.record_processed_event(
-                    event_id, document_id, "document.embed"
+                newly_recorded = await record_processed_event(
+                    outbox,
+                    event_id,
+                    document_id,
+                    "document.embed",
+                    event_version,
                 )
                 if not newly_recorded:
                     logger.info(
@@ -144,9 +158,9 @@ class EmbeddingConsumer:
                     return
 
                 # 2) Stale-version guard.
-                if await outbox.is_stale_event(document_id, event_version):
+                if not await is_version_processable(repo, outbox, document_id, event_version):
                     logger.warning(
-                        "stale event event_id=%s document_id=%s event_version=%s; "
+                        "non-pending event event_id=%s document_id=%s event_version=%s; "
                         "ack without mutation",
                         event_id,
                         document_id,
@@ -157,10 +171,11 @@ class EmbeddingConsumer:
 
                 # 3) Idempotent embed work. Re-running over the same chunk_ids
                 # rewrites the same cached embeddings keyed by chunk_hash.
-                chunks = (
-                    await repo.get_chunks_by_ids(chunk_ids)
-                    if chunk_ids
-                    else await repo.get_chunks(document_id)
+                chunks = await get_chunks_for_version(
+                    repo,
+                    document_id,
+                    event_version,
+                    chunk_ids,
                 )
                 await self._embed_chunks(chunks)
 
@@ -169,6 +184,10 @@ class EmbeddingConsumer:
 
                 # 5) Transactional next stage: append outbox event for
                 # document.index in the SAME transaction.
+                if not await is_version_processable(repo, outbox, document_id, event_version):
+                    await session.rollback()
+                    return
+
                 index_event = build_next_event(
                     document_id=document_id,
                     document_version=event_version,
@@ -185,12 +204,14 @@ class EmbeddingConsumer:
                     document_id,
                     len(chunks),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "embed failed event_id=%s document_id=%s", event_id, document_id
                 )
                 await session.rollback()
-                await self._failure_marker(document_id)
+                await call_failure_marker(
+                    self._failure_marker, document_id, event_version, exc
+                )
                 raise
 
     async def _embed_chunks(self, chunks: list[Any]) -> dict[str, list[float]]:

@@ -14,7 +14,7 @@ const strategy = ref("");
 const result = ref<RAGResponse | null>(null);
 const loading = ref(false);
 const error = ref("");
-const strategies = ["", "fast_faq", "standard", "procedural", "deep_research", "low_latency", "high_accuracy"];
+const strategies = ["", "fast_faq", "standard", "deep_research"];
 const sourceTitle = (source: Record<string, unknown>, index: number) => String(source.title ?? source.document_title ?? source.filename ?? `Source ${index + 1}`);
 const sourceContent = (source: Record<string, unknown>) => String(source.content ?? source.text ?? source.chunk_text ?? source.snippet ?? "");
 const sourceScore = (source: Record<string, unknown>) => Number(source.score ?? source.rerank_score ?? source.similarity ?? 0);
@@ -66,4 +66,3 @@ async function run(): Promise<void> {
 @media (max-width: 900px) { .query-form { grid-template-columns: 1fr 1fr; }.question-field { grid-column: 1 / -1; grid-row: 1; }.run-button { grid-column: 2; }.rag-results { grid-template-columns: 1fr; }.sources-card { grid-column: auto; } }
 @media (max-width: 620px) { .query-form { display: flex; align-items: stretch; flex-direction: column; }.pipeline { display: none; }.source-cards { grid-template-columns: 1fr; } }
 </style>
-

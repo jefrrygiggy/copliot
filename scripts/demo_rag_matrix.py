@@ -32,7 +32,7 @@ class RAGCase:
     forbidden_sources: tuple[str, ...] = ()
     forbidden_answer_terms: tuple[str, ...] = ()
     forbidden_answer_groups: tuple[tuple[str, ...], ...] = ()
-    strategy: str = "low_latency"
+    strategy: str = "fast_faq"
     surface: str = "rag"
 
 

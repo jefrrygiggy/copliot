@@ -24,17 +24,24 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from copilot.config import settings
 from copilot.domain.document.entities import DocumentStatus
 from copilot.infrastructure.database.connection import async_session_factory
-from copilot.infrastructure.rabbitmq.consumers.parse import _mark_failed
 from copilot.infrastructure.rabbitmq.worker_runtime import (
     ConsumerRunner,
     OutboxRepositoryPort,
+    activate_version,
     build_outbox_repo,
+    call_failure_marker,
+    get_chunks_for_version,
+    is_version_processable,
+    mark_pending_version_failed,
     parse_envelope,
+    record_processed_event,
+    update_version_status,
 )
 
 if TYPE_CHECKING:
@@ -71,7 +78,15 @@ class IndexConsumer:
         self._ingestor = ingestor
         self._connection_factory = connection_factory
         self._runner = runner
-        self._failure_marker = failure_marker or (lambda document_id: _mark_failed(self._session_factory, document_id))
+        self._failure_marker = failure_marker or (
+            lambda document_id, document_version, error=None: mark_pending_version_failed(
+                self._session_factory,
+                self._document_repo_factory,
+                document_id,
+                document_version,
+                error,
+            )
+        )
 
     def _get_cache(self) -> Any:
         if self._cache is not None:
@@ -136,7 +151,13 @@ class IndexConsumer:
             outbox: OutboxRepositoryPort = self._outbox_repo_factory(session)
             try:
                 # 1) Dedup.
-                newly_recorded = await outbox.record_processed_event(event_id, document_id, "document.index")
+                newly_recorded = await record_processed_event(
+                    outbox,
+                    event_id,
+                    document_id,
+                    "document.index",
+                    event_version,
+                )
                 if not newly_recorded:
                     logger.info(
                         "index event_id=%s already processed; ack no-op",
@@ -146,9 +167,9 @@ class IndexConsumer:
                     return
 
                 # 2) Stale-version guard.
-                if await outbox.is_stale_event(document_id, event_version):
+                if not await is_version_processable(repo, outbox, document_id, event_version):
                     logger.warning(
-                        "stale event event_id=%s document_id=%s event_version=%s; ack without mutation",
+                        "non-pending event event_id=%s document_id=%s event_version=%s; ack without mutation",
                         event_id,
                         document_id,
                         event_version,
@@ -157,18 +178,30 @@ class IndexConsumer:
                     return
 
                 # 3) Guarded transition PROCESSING -> INDEXING (entering).
-                await repo.update_status_transitioned(document_id, DocumentStatus.INDEXING)
+                await update_version_status(
+                    repo,
+                    document_id,
+                    event_version,
+                    DocumentStatus.INDEXING,
+                )
 
                 document = await repo.get_by_id_with_acl(document_id)
                 if document is None:
                     raise ValueError(f"Document {document_id} not found")
 
-                chunks = await repo.get_chunks_by_ids(chunk_ids) if chunk_ids else await repo.get_chunks(document_id)
+                chunks = await get_chunks_for_version(
+                    repo,
+                    document_id,
+                    event_version,
+                    chunk_ids,
+                )
                 if not chunks:
-                    # No chunks to index: advance INDEXING -> INDEXED. No
-                    # next-stage publish (terminal stage); completion is the
-                    # processed_events row inserted above (record_processed_event).
-                    await repo.update_status_transitioned(document_id, DocumentStatus.INDEXED)
+                    if not await is_version_processable(
+                        repo, outbox, document_id, event_version
+                    ):
+                        await session.rollback()
+                        return
+                    await activate_version(repo, document_id, event_version)
                     await self._enqueue_gap_reevaluations(
                         session,
                         outbox,
@@ -182,14 +215,27 @@ class IndexConsumer:
                 # 4) Idempotent vector write (delete + re-insert heals partials).
                 embeddings = await self._resolve_embeddings(chunks)
                 ingestor = self._get_ingestor()
-                await ingestor.delete_document_from_stores(document_id)
-                nodes = ingestor.build_text_nodes(chunks, document, embeddings)
+                if not await is_version_processable(repo, outbox, document_id, event_version):
+                    await session.rollback()
+                    return
+                await self._delete_version_vectors(
+                    ingestor, document_id, event_version
+                )
+                index_document = await self._version_metadata_view(
+                    repo, document, document_id, event_version
+                )
+                nodes = ingestor.build_text_nodes(
+                    chunks, index_document, embeddings
+                )
                 await ingestor.ingest_nodes(nodes)
 
                 # 5) Guarded transition INDEXING -> INDEXED. No next-stage
                 # publish (terminal stage); completion is signaled by the
                 # processed_events row inserted at the top of the handler.
-                await repo.update_status_transitioned(document_id, DocumentStatus.INDEXED)
+                if not await is_version_processable(repo, outbox, document_id, event_version):
+                    await session.rollback()
+                    return
+                await activate_version(repo, document_id, event_version)
                 await self._enqueue_gap_reevaluations(
                     session,
                     outbox,
@@ -205,11 +251,49 @@ class IndexConsumer:
                     document_id,
                     len(chunks),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("index failed event_id=%s document_id=%s", event_id, document_id)
                 await session.rollback()
-                await self._failure_marker(document_id)
+                await call_failure_marker(
+                    self._failure_marker, document_id, event_version, exc
+                )
                 raise
+
+    @staticmethod
+    async def _version_metadata_view(
+        repo: Any,
+        document: Any,
+        document_id: str,
+        document_version: int,
+    ) -> Any:
+        """Overlay pending snapshot metadata without mutating the active ORM row."""
+        getter = getattr(repo, "get_version", None)
+        if not callable(getter):
+            return document
+        snapshot = await getter(document_id, document_version)
+        if snapshot is None:
+            return document
+        return SimpleNamespace(
+            id=document.id,
+            acl_entries=document.acl_entries,
+            title=snapshot.title,
+            filename=snapshot.filename,
+            active_version=document_version,
+            version=document_version,
+        )
+
+    @staticmethod
+    async def _delete_version_vectors(
+        ingestor: Any, document_id: str, document_version: int
+    ) -> None:
+        """Drop only the version being replaced; never delete an older active set."""
+        versioned = getattr(ingestor, "delete_document_version_from_stores", None)
+        if versioned is not None:
+            await versioned(document_id, document_version)
+            return
+        if int(document_version) != 1:
+            raise RuntimeError("ingestor does not support version-scoped vector deletion")
+        await ingestor.delete_document_from_stores(document_id)
 
     async def _enqueue_gap_reevaluations(
         self,

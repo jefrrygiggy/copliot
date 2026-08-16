@@ -31,7 +31,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from copilot.application.document.chunker import split_text
+from copilot.application.document.chunker import build_chunk_specs
+from copilot.application.document.parsers import extract_document
 from copilot.domain.knowledge_gap.entities import calculate_priority_score, normalize_question
 from copilot.infrastructure.database.models.audit_log import AuditLogModel
 from copilot.infrastructure.database.models.chat import ChatMessageModel, ChatSessionModel
@@ -253,6 +254,117 @@ DOCUMENTS: tuple[DemoDocument, ...] = (
         "knowledge_governance_playbook.md",
         role_acl="KNOWLEDGE_MANAGER",
     ),
+    DemoDocument(
+        "office_access_safety",
+        "办公区域门禁与访客安全须知",
+        DEMO_DIR / "office_access_safety.txt",
+        "office_access_safety.txt",
+    ),
+    DemoDocument(
+        "payroll_benefits_faq",
+        "薪酬发放与福利常见问题",
+        DEMO_DIR / "payroll_benefits_faq.txt",
+        "payroll_benefits_faq.txt",
+    ),
+    DemoDocument(
+        "data_backup_contacts",
+        "业务数据备份联系人清单",
+        DEMO_DIR / "data_backup_contacts.txt",
+        "data_backup_contacts.txt",
+        role_acl="ENGINEER",
+    ),
+    DemoDocument(
+        "cafeteria_shuttle_guide",
+        "园区餐厅与班车指南",
+        DEMO_DIR / "cafeteria_shuttle_guide.txt",
+        "cafeteria_shuttle_guide.txt",
+    ),
+    DemoDocument(
+        "legal_contract_intake",
+        "合同法务初审提交说明",
+        DEMO_DIR / "legal_contract_intake.txt",
+        "legal_contract_intake.txt",
+    ),
+    DemoDocument(
+        "project_delivery_playbook",
+        "项目交付管理手册",
+        DEMO_DIR / "project_delivery_playbook.docx",
+        "project_delivery_playbook.docx",
+    ),
+    DemoDocument(
+        "performance_review_policy",
+        "绩效评审与申诉办法",
+        DEMO_DIR / "performance_review_policy.docx",
+        "performance_review_policy.docx",
+    ),
+    DemoDocument(
+        "crm_sales_process", "CRM 商机与折扣审批流程", DEMO_DIR / "crm_sales_process.docx", "crm_sales_process.docx"
+    ),
+    DemoDocument(
+        "asset_inventory_policy",
+        "IT 资产盘点与报废规范",
+        DEMO_DIR / "asset_inventory_policy.docx",
+        "asset_inventory_policy.docx",
+        department_acl="engineering",
+    ),
+    DemoDocument(
+        "training_certification_guide",
+        "岗位培训与认证指南",
+        DEMO_DIR / "training_certification_guide.docx",
+        "training_certification_guide.docx",
+    ),
+    DemoDocument(
+        "business_continuity_plan",
+        "业务连续性与应急办公计划",
+        DEMO_DIR / "business_continuity_plan.docx",
+        "business_continuity_plan.docx",
+    ),
+    DemoDocument(
+        "cloud_resource_quota",
+        "云资源配额与扩容规范",
+        DEMO_DIR / "cloud_resource_quota.pdf",
+        "cloud_resource_quota.pdf",
+        role_acl="ENGINEER",
+    ),
+    DemoDocument(
+        "database_backup_standard",
+        "数据库备份与恢复标准",
+        DEMO_DIR / "database_backup_standard.pdf",
+        "database_backup_standard.pdf",
+        role_acl="ENGINEER",
+    ),
+    DemoDocument(
+        "privacy_request_sop",
+        "个人信息权利请求处理 SOP",
+        DEMO_DIR / "privacy_request_sop.pdf",
+        "privacy_request_sop.pdf",
+    ),
+    DemoDocument(
+        "vendor_security_assessment",
+        "供应商安全评估准入标准",
+        DEMO_DIR / "vendor_security_assessment.pdf",
+        "vendor_security_assessment.pdf",
+    ),
+    DemoDocument(
+        "api_gateway_operations",
+        "API 网关运行维护手册",
+        DEMO_DIR / "api_gateway_operations.pdf",
+        "api_gateway_operations.pdf",
+        role_acl="ENGINEER",
+    ),
+    DemoDocument(
+        "quality_release_checklist",
+        "软件质量发布检查单",
+        DEMO_DIR / "quality_release_checklist.pdf",
+        "quality_release_checklist.pdf",
+        role_acl="ENGINEER",
+    ),
+    DemoDocument(
+        "customer_onboarding_sop",
+        "企业客户开通与交付 SOP",
+        DEMO_DIR / "customer_onboarding_sop.pdf",
+        "customer_onboarding_sop.pdf",
+    ),
 )
 
 
@@ -346,9 +458,7 @@ async def _upsert_reference_data(
 ) -> tuple[dict[str, DepartmentModel], dict[str, RoleModel], dict[str, UserModel]]:
     departments: dict[str, DepartmentModel] = {}
     for key, (name, description) in DEPARTMENTS.items():
-        department_result = await session.execute(
-            select(DepartmentModel).where(DepartmentModel.name == name).limit(1)
-        )
+        department_result = await session.execute(select(DepartmentModel).where(DepartmentModel.name == name).limit(1))
         department = department_result.scalars().first()
         if department is None:
             department = DepartmentModel(id=demo_id("department", key), name=name, description=description)
@@ -360,9 +470,7 @@ async def _upsert_reference_data(
 
     permissions: dict[str, PermissionModel] = {}
     for code, name in PERMISSIONS.items():
-        permission_result = await session.execute(
-            select(PermissionModel).where(PermissionModel.code == code)
-        )
+        permission_result = await session.execute(select(PermissionModel).where(PermissionModel.code == code))
         permission = permission_result.scalar_one_or_none()
         if permission is None:
             permission = PermissionModel(id=demo_id("permission", code), code=code, name=name)
@@ -376,9 +484,7 @@ async def _upsert_reference_data(
     roles: dict[str, RoleModel] = {}
     for code, (name, permission_codes) in ROLES.items():
         role_result = await session.execute(
-            select(RoleModel)
-            .where(RoleModel.code == code)
-            .options(selectinload(RoleModel.permissions))
+            select(RoleModel).where(RoleModel.code == code).options(selectinload(RoleModel.permissions))
         )
         role = role_result.scalar_one_or_none()
         if role is None:
@@ -401,9 +507,7 @@ async def _upsert_reference_data(
     users: dict[str, UserModel] = {}
     for spec in USERS:
         user_result = await session.execute(
-            select(UserModel)
-            .where(UserModel.username == spec.username)
-            .options(selectinload(UserModel.roles))
+            select(UserModel).where(UserModel.username == spec.username).options(selectinload(UserModel.roles))
         )
         user = user_result.scalar_one_or_none()
         if user is None:
@@ -432,7 +536,17 @@ async def _upsert_documents(
     document_ids: list[str] = []
     for spec in DOCUMENTS:
         data = spec.source_path.read_bytes()
-        text = data.decode("utf-8")
+        structured_document = await extract_document(data, spec.source_path.suffix)
+        specs = await asyncio.to_thread(
+            build_chunk_specs,
+            structured_document,
+            strategy="heading_aware_parent_child",
+            parent_size=1000,
+            child_size=360,
+            child_overlap=60,
+            hard_max_tokens=480,
+            tokenizer_name=None,
+        )
         doc_id = demo_id("document", spec.key)
         document_ids.append(doc_id)
         content_hash = hashlib.sha256(data).hexdigest()
@@ -470,16 +584,29 @@ async def _upsert_documents(
         await session.execute(delete(DocumentACLModel).where(DocumentACLModel.document_id == doc_id))
         await session.flush()
 
-        chunks = split_text(text, chunk_size=800, chunk_overlap=120)
-        for index, content in enumerate(chunks):
-            chunk_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        chunk_ids = [demo_id("chunk", f"{spec.key}:{index}") for index in range(len(specs))]
+        parent_ids = {
+            chunk.parent_group: chunk_ids[index]
+            for index, chunk in enumerate(specs)
+            if chunk.chunk_type == "parent" and chunk.parent_group is not None
+        }
+        for index, chunk in enumerate(specs):
+            chunk_hash = hashlib.sha256(chunk.text.encode("utf-8")).hexdigest()
             session.add(
                 DocumentChunkModel(
-                    id=demo_id("chunk", f"{spec.key}:{index}"),
+                    id=chunk_ids[index],
                     document_id=doc_id,
                     chunk_index=index,
-                    chunk_text=content,
+                    chunk_text=chunk.text,
                     chunk_hash=chunk_hash,
+                    chunk_type=chunk.chunk_type,
+                    parent_chunk_id=(
+                        parent_ids.get(chunk.parent_group)
+                        if chunk.chunk_type == "child" and chunk.parent_group is not None
+                        else None
+                    ),
+                    chunk_strategy=chunk.strategy,
+                    chunk_metadata=chunk.metadata,
                 )
             )
 
@@ -687,8 +814,9 @@ async def _index_documents(document_ids: list[str]) -> list[str]:
             )
             document = result.scalar_one()
             try:
-                vectors = await aembed_documents([chunk.chunk_text for chunk in document.chunks])
-                embeddings = {str(chunk.id): vector for chunk, vector in zip(document.chunks, vectors, strict=True)}
+                child_chunks = [chunk for chunk in document.chunks if chunk.chunk_type == "child"]
+                vectors = await aembed_documents([chunk.chunk_text for chunk in child_chunks])
+                embeddings = {str(chunk.id): vector for chunk, vector in zip(child_chunks, vectors, strict=True)}
                 nodes = build_text_nodes(document.chunks, document, embeddings)
                 await delete_document_from_stores(doc_id)
                 await ingest_nodes(nodes)

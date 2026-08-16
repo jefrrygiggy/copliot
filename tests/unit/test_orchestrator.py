@@ -7,9 +7,6 @@ import pytest
 from copilot.rag.orchestrator import (
     DEEP_RESEARCH,
     FAST_FAQ,
-    HIGH_ACCURACY,
-    LOW_LATENCY,
-    PROCEDURAL,
     STANDARD,
     RAGOrchestrator,
     RAGStrategy,
@@ -32,14 +29,14 @@ class TestStrategySelection:
         s = self.orch.select_strategy("what is retrieval augmented generation")
         assert s.name in ("fast_faq", "standard")
 
-    def test_how_to_selects_procedural(self) -> None:
+    def test_how_to_selects_standard(self) -> None:
         s = self.orch.select_strategy("如何配置 PostgreSQL 数据库")
-        assert s.name == "procedural"
+        assert s.name == "standard"
         assert s.use_rerank is True
 
-    def test_step_by_step_selects_procedural(self) -> None:
+    def test_step_by_step_selects_standard(self) -> None:
         s = self.orch.select_strategy("请列出部署步骤")
-        assert s.name == "procedural"
+        assert s.name == "standard"
 
     def test_comparison_selects_deep_research(self) -> None:
         s = self.orch.select_strategy("对比 Milvus 和 Elasticsearch 的优缺点")
@@ -52,9 +49,9 @@ class TestStrategySelection:
         assert s.retrieval_mode == "hybrid"
         assert s.use_rerank is True
 
-    def test_low_latency_budget_forces_low_latency(self) -> None:
+    def test_low_latency_budget_forces_fast_faq(self) -> None:
         s = self.orch.select_strategy("something", latency_budget="low")
-        assert s.name == "low_latency"
+        assert s.name == "fast_faq"
         assert s.retrieval_mode == "hybrid"
 
     def test_complexity_classifier_is_deterministic(self) -> None:
@@ -66,9 +63,9 @@ class TestStrategySelection:
             == "complex"
         )
 
-    def test_unlimited_budget_with_complex_selects_high_accuracy(self) -> None:
+    def test_unlimited_budget_with_complex_selects_deep_research(self) -> None:
         s = self.orch.select_strategy("something", complexity="complex", latency_budget="unlimited")
-        assert s.name == "high_accuracy"
+        assert s.name == "deep_research"
         assert s.retrieval_mode == "hybrid"
 
     def test_simple_complexity_short_circuits(self) -> None:
@@ -89,16 +86,16 @@ class TestStrategyOverride:
         self.orch = RAGOrchestrator()
 
     def test_explicit_override_wins(self) -> None:
-        s = self.orch.select_strategy("什么是RAG", strategy_name="high_accuracy")
-        assert s.name == "high_accuracy"
+        s = self.orch.select_strategy("什么是RAG", strategy_name="deep_research")
+        assert s.name == "deep_research"
 
     def test_unknown_override_falls_back_to_auto(self) -> None:
         s = self.orch.select_strategy("什么是RAG", strategy_name="nonexistent")
         assert s.name == "fast_faq"
 
     def test_override_ignores_complexity(self) -> None:
-        s = self.orch.select_strategy("anything", complexity="simple", strategy_name="low_latency")
-        assert s.name == "low_latency"
+        s = self.orch.select_strategy("anything", complexity="simple", strategy_name="standard")
+        assert s.name == "standard"
 
 
 class TestToMetadata:
@@ -128,7 +125,7 @@ class TestToMetadata:
 
 
 class TestStrategyCatalogue:
-    @pytest.mark.parametrize("strategy", [FAST_FAQ, STANDARD, PROCEDURAL, DEEP_RESEARCH, LOW_LATENCY, HIGH_ACCURACY])
+    @pytest.mark.parametrize("strategy", [FAST_FAQ, STANDARD, DEEP_RESEARCH])
     def test_strategy_name_nonempty(self, strategy: RAGStrategy) -> None:
         assert strategy.name
         assert strategy.retrieval_mode == "hybrid"

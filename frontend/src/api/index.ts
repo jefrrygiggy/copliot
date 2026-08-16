@@ -100,6 +100,7 @@ export const documentApi = {
   },
   remove: async (id: string) => api.delete(`/documents/${id}`),
   retry: async (id: string) => (await api.post(`/documents/${id}/retry`)).data,
+  reprocess: async (id: string) => (await api.post(`/documents/${id}/reprocess`)).data,
   getAcl: async (id: string) => (await api.get<DocumentACL>(`/documents/${id}/acl`)).data,
   updateAcl: async (id: string, departmentIds: string[], roleIds: string[]) =>
     (await api.put(`/documents/${id}/acl`, { department_ids: departmentIds, role_ids: roleIds })).data,

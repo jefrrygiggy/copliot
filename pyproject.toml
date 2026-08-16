@@ -47,10 +47,13 @@ dependencies = [
     "llama-index-llms-langchain>=0.8.0",
     "llama-index-embeddings-langchain>=0.5.0",
     "llama-index-vector-stores-milvus>=0.4.0",
+    "charset-normalizer>=3.4.0",
+    "markdown-it-py>=4.0.0",
     "pypdf>=5.0.0",
     "python-docx>=1.1.0",
-    "python-pptx>=0.6.23",
-    "openpyxl>=3.1.0",
+    # Layout-aware PDF parsing/OCR and a unified document representation.
+    # DOCX keeps its faster native OOXML path but shares the same element model.
+    "docling>=2.48.0",
     "llama-index-llms-openai>=0.7.9",
     "langgraph-checkpoint-redis>=0.5.0",
     "python-dotenv>=1.2.2",

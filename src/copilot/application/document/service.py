@@ -61,7 +61,11 @@ from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
 from copilot.application.document.constants import ALLOWED_FILE_TYPES
-from copilot.application.document.dto import DocumentACLDTO, DocumentDTO
+from copilot.application.document.dto import (
+    DocumentACLDTO,
+    DocumentDTO,
+    DocumentVersionDTO,
+)
 from copilot.application.document.validation import (
     MAGIC_SIGNATURES,
     validate_upload,
@@ -79,6 +83,7 @@ from copilot.domain.document.events import parse_event
 from copilot.domain.document.exceptions import (
     DocumentNotFoundError,
     DocumentStatusError,
+    DocumentVersionConflictError,
     InvalidDocumentVisibilityError,
     PublishError,
     StorageError,
@@ -108,10 +113,9 @@ MAX_RETRY_COUNT = 3
 _MIME_TO_EXT: dict[str, str] = {
     "text/plain": "txt",
     "text/markdown": "md",
+    "text/x-markdown": "md",
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 }
 
 
@@ -355,7 +359,7 @@ class DocumentService:
         # so we validate against the head bytes and the declared size here.
         head_bytes = data[:16]
         validate_upload(filename, content_type, len(data), head_bytes)
-        # Zip-bomb guard for zip-based OOXML containers (docx/xlsx/pptx). The
+        # Zip-bomb guard for the zip-based DOCX OOXML container. The
         # guard inspects archive metadata only (never decompresses payloads).
         if file_type in MAGIC_SIGNATURES and file_type != "pdf":
             validate_zip_archive(data)
@@ -369,6 +373,39 @@ class DocumentService:
             user_id, document_hash, tenant_id=ctx.tenant_id
         )
         if existing is not None:
+            if not self._publisher_explicit:
+                # Production path: keep the active snapshot queryable and
+                # rebuild the reused immutable object as a pending version.
+                # The explicitly injected publisher path below is retained as
+                # a legacy test/adapter seam.
+                next_version = int(existing.version or 1) + 1
+                snapshot = DocumentVersionDTO(
+                    id=self._new_id(),
+                    document_id=str(existing.id),
+                    version=next_version,
+                    title=effective_title,
+                    filename=filename,
+                    object_key=existing.object_key,
+                    file_size=len(data),
+                    file_type=file_type,
+                    document_hash=document_hash,
+                    status=DocumentStatus.PROCESSING.value,
+                )
+                persisted = await repo.stage_content_update(
+                    str(existing.id), int(existing.version or 1), snapshot
+                )
+                await self._write_acl(
+                    str(persisted.id),
+                    selected_departments,
+                    selected_roles,
+                    selected_users,
+                )
+                await self._publish_parse_version(snapshot)
+                # Compatibility for the upload response: status describes the
+                # newly queued job; persisted.status still describes the old
+                # active snapshot until activation.
+                return _replace(persisted, status=DocumentStatus.PROCESSING.value)
+
             # Frozen DTO: build the updated snapshot via dataclass.replace and
             # persist it through update_document (which bypasses the transition
             # guard intentionally - a re-upload resets READY/FAILED straight to
@@ -469,6 +506,108 @@ class DocumentService:
         # UPLOADING placeholder used for the initial insert.
         doc = _replace(doc, status=DocumentStatus.PROCESSING.value)
         return doc
+
+    async def replace_content(
+        self,
+        ctx: SecurityContext,
+        document_id: str,
+        *,
+        expected_version: int,
+        filename: str,
+        data: bytes,
+        content_type: str = "",
+        title: str | None = None,
+    ) -> tuple[DocumentDTO, bool]:
+        """Stage immutable replacement bytes and enqueue a side-by-side build.
+
+        ``expected_version`` is the logical document's monotonic ETag (the
+        value exposed as ``DocumentDTO.version``), not merely the currently
+        serving ``active_version``.  The repository performs the decisive
+        compare-and-swap so two writers cannot both reserve the same version.
+        The active snapshot remains searchable until the index consumer
+        atomically activates this pending snapshot.
+
+        Returns ``(document, changed)``. Re-sending the active bytes is an
+        idempotent no-op and does not create another business version.
+        """
+        repo = self._uow.document_repo
+        doc = await repo.get_by_id(document_id)
+        if doc is None or doc.status == DocumentStatus.DELETED.value:
+            raise DocumentNotFoundError(f"Document {document_id} not found")
+        if not ctx.is_admin and (
+            (doc.tenant_id or "default") != (ctx.tenant_id or "default")
+            or str(doc.upload_user_id) != str(ctx.user_id)
+        ):
+            # Do not expose whether an inaccessible logical id exists.
+            raise DocumentNotFoundError(f"Document {document_id} not found")
+        if int(doc.version or 1) != int(expected_version):
+            raise DocumentVersionConflictError(
+                expected_version=expected_version,
+                actual_version=int(doc.version or 1),
+            )
+        if doc.pending_version is not None:
+            raise DocumentVersionConflictError(
+                "A document version is already being processed",
+                expected_version=expected_version,
+                actual_version=int(doc.version or 1),
+            )
+
+        file_type = _resolve_file_type(filename, content_type)
+        validate_upload(filename, content_type, len(data), data[:16])
+        if file_type in MAGIC_SIGNATURES and file_type != "pdf":
+            validate_zip_archive(data)
+
+        document_hash = hashlib.sha256(data).hexdigest()
+        if document_hash == doc.document_hash:
+            return doc, False
+
+        next_version = int(doc.version or 1) + 1
+        safe_filename = _os.path.basename(filename.replace("\\", "/")) or doc.filename
+        # The attempt id is important: concurrent writers for the same vN must
+        # never overwrite each other's MinIO object before the DB CAS chooses a
+        # winner. The losing writer removes only its own immutable object.
+        object_key = (
+            f"{doc.tenant_id or 'default'}/{doc.upload_user_id}/{doc.id}/"
+            f"v{next_version}/{self._new_id()}/{safe_filename}"
+        )
+        try:
+            await self._storage.put_object(
+                object_key,
+                io.BytesIO(data),
+                len(data),
+                content_type or "application/octet-stream",
+            )
+        except StorageError:
+            raise
+        except Exception as exc:
+            raise StorageError(
+                f"Failed to store object {object_key}", retryable=True, cause=exc
+            ) from exc
+
+        snapshot = DocumentVersionDTO(
+            id=self._new_id(),
+            document_id=str(doc.id),
+            version=next_version,
+            title=title or doc.title,
+            filename=safe_filename,
+            object_key=object_key,
+            file_size=len(data),
+            file_type=file_type,
+            document_hash=document_hash,
+            status=DocumentStatus.PROCESSING.value,
+        )
+        try:
+            persisted = await repo.stage_content_update(
+                str(doc.id), expected_version, snapshot
+            )
+            await self._publish_parse_version(snapshot)
+        except Exception:
+            # The DB transaction is still caller-owned and will roll back. A
+            # losing CAS/publish failure must not leak its private upload.
+            with contextlib.suppress(Exception):
+                await self._storage.delete_object(object_key)
+            raise
+        return persisted, True
 
     async def _validate_visibility(
         self,
@@ -601,14 +740,30 @@ class DocumentService:
 
     async def _publish_parse(self, doc: DocumentDTO) -> None:
         """Append a versioned parse event to the transaction-bound outbox."""
+        await self._publish_parse_version(
+            DocumentVersionDTO(
+                document_id=str(doc.id),
+                version=int(doc.version or 1),
+                title=doc.title,
+                filename=doc.filename,
+                object_key=doc.object_key,
+                file_size=doc.file_size,
+                file_type=doc.file_type,
+                document_hash=doc.document_hash,
+                status=doc.status,
+            )
+        )
+
+    async def _publish_parse_version(self, version: DocumentVersionDTO) -> None:
+        """Append a parse event for an immutable business-version snapshot."""
         event = parse_event(
-            document_id=str(doc.id),
-            document_version=int(doc.version or 1),
+            document_id=str(version.document_id),
+            document_version=int(version.version),
             # The schema intentionally keeps correlation IDs portable at
             # VARCHAR(36); document version remains part of the event payload.
-            correlation_id=str(doc.id),
-            object_key=doc.object_key,
-            file_type=doc.file_type,
+            correlation_id=str(version.document_id),
+            object_key=version.object_key,
+            file_type=version.file_type,
         )
         if self._publisher_explicit:
             # Explicit publishers are a compatibility/testing seam. Runtime
@@ -671,13 +826,47 @@ class DocumentService:
             and (doc.tenant_id or "default") != (ctx.tenant_id or "default")
         ):
             raise DocumentNotFoundError(f"Document {document_id} not found")
-        if doc.status != DocumentStatus.FAILED.value:
+        current_retries = doc.retry_count or 0
+        if current_retries >= MAX_RETRY_COUNT:
             raise DocumentStatusError(
                 current=doc.status,
                 attempted=DocumentStatus.PROCESSING.value,
             )
-        current_retries = doc.retry_count or 0
-        if current_retries >= MAX_RETRY_COUNT:
+
+        if not self._publisher_explicit:
+            # A failed pending build is deliberately detached from
+            # ``pending_version`` so late same-version events cannot revive it.
+            # Retrying therefore creates the next immutable version while
+            # reusing the failed version's already durable MinIO object.
+            failed_snapshot = await repo.get_version(
+                str(doc.id), int(doc.version or 1)
+            )
+            if (
+                failed_snapshot is not None
+                and failed_snapshot.status == DocumentStatus.FAILED.value
+            ):
+                next_version = int(doc.version or 1) + 1
+                retry_snapshot = _replace(
+                    failed_snapshot,
+                    id=self._new_id(),
+                    version=next_version,
+                    status=DocumentStatus.PROCESSING.value,
+                    error=None,
+                    created_at=None,
+                    updated_at=None,
+                )
+                persisted = await repo.stage_content_update(
+                    str(doc.id), int(doc.version or 1), retry_snapshot
+                )
+                persisted = await repo.update_document(
+                    _replace(persisted, retry_count=current_retries + 1)
+                )
+                await self._publish_parse_version(retry_snapshot)
+                return _replace(
+                    persisted, status=DocumentStatus.PROCESSING.value
+                )
+
+        if doc.status != DocumentStatus.FAILED.value:
             raise DocumentStatusError(
                 current=doc.status,
                 attempted=DocumentStatus.PROCESSING.value,
@@ -687,6 +876,81 @@ class DocumentService:
             doc,
             retry_count=current_retries + 1,
             status=DocumentStatus.PROCESSING.value,
+        )
+        persisted = await repo.update_document(updated)
+        await self._publish_parse(persisted)
+        return persisted
+
+    async def reprocess(
+        self, document_id: str, *, ctx: SecurityContext | None = None
+    ) -> DocumentDTO:
+        """Rebuild an existing document from the original MinIO object.
+
+        Reprocessing is deliberately different from ``retry``: it is used to
+        apply a new parser/chunker configuration to a successfully indexed
+        document without asking the user to upload the same bytes again.  A
+        fresh document version makes any in-flight events from the previous
+        build stale, and the normal transactional Outbox pipeline performs
+        parse -> embed -> index.
+
+        Only terminal ``READY``/``FAILED`` rows are accepted.  This prevents
+        two administrative rebuilds from racing while the version guard still
+        protects against delayed messages from older versions.
+        """
+        repo = self._uow.document_repo
+        doc = await repo.get_by_id(document_id)
+        if doc is None or doc.status == DocumentStatus.DELETED.value:
+            raise DocumentNotFoundError(f"Document {document_id} not found")
+        if (
+            ctx is not None
+            and not ctx.is_admin
+            and (doc.tenant_id or "default") != (ctx.tenant_id or "default")
+        ):
+            raise DocumentNotFoundError(f"Document {document_id} not found")
+        if doc.status not in {
+            DocumentStatus.INDEXED.value,
+            DocumentStatus.READY.value,
+            DocumentStatus.FAILED.value,
+        }:
+            raise DocumentStatusError(
+                current=doc.status,
+                attempted=DocumentStatus.PROCESSING.value,
+            )
+
+        if not self._publisher_explicit:
+            if doc.pending_version is not None:
+                raise DocumentStatusError(
+                    current=doc.status,
+                    attempted=DocumentStatus.PROCESSING.value,
+                )
+            next_version = int(doc.version or 1) + 1
+            snapshot = DocumentVersionDTO(
+                id=self._new_id(),
+                document_id=str(doc.id),
+                version=next_version,
+                title=doc.title,
+                filename=doc.filename,
+                object_key=doc.object_key,
+                file_size=doc.file_size,
+                file_type=doc.file_type,
+                document_hash=doc.document_hash,
+                status=DocumentStatus.PROCESSING.value,
+            )
+            persisted = await repo.stage_content_update(
+                str(doc.id), int(doc.version or 1), snapshot
+            )
+            await self._publish_parse_version(snapshot)
+            return _replace(
+                persisted,
+                status=DocumentStatus.PROCESSING.value,
+                retry_count=0,
+            )
+
+        updated = _replace(
+            doc,
+            status=DocumentStatus.PROCESSING.value,
+            version=(doc.version or 1) + 1,
+            retry_count=0,
         )
         persisted = await repo.update_document(updated)
         await self._publish_parse(persisted)

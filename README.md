@@ -22,10 +22,10 @@
 Enterprise Knowledge Copilot 是一个**企业级知识治理与智能问答平台**，融合：
 
 - **Supervisor Multi-Agent 编排** — 简单问答直达 RAG 快路径，复杂任务由
-  Supervisor 拆解为 1–5 个步骤，按依赖并行调度 Research、Ops、Analyst、Reviewer
+  Supervisor 拆解为 1–5 个步骤，按依赖并行调度 Research、Ops、Quality、Reviewer
 - **可恢复自纠错 RAG** — Research Agent 复用 LangGraph RAG 子图，通过文档评分、
   查询改写、答案规则验证和忠实度检查约束回答，Redis Checkpoint 支持恢复
-- **6 档确定性检索策略** — RAG 子图根据意图、复杂度、关键词和延迟预算，
+- **3 档确定性检索策略** — RAG 子图根据意图、复杂度、关键词和延迟预算，
   零额外 LLM 调用控制 Multi-Query、TopK、缓存和验证深度
 - **混合检索** — Milvus Dense + MySQL 语料上的进程内中文 BM25 双路召回，
   RRF 消除异构分数不可比问题，单路故障降级及 Reranker 失败时保留融合顺序
@@ -69,7 +69,7 @@ Enterprise Knowledge Copilot 是一个**企业级知识治理与智能问答平�
 ## 🎯 功能特性
 
 ### 🤖 Supervisor Multi-Agent 问答
-- 能力路由 → RAG 快路径 / Ops / Analyst / Supervisor
+- 能力路由 → RAG 快路径 / Ops / Quality / Supervisor
 - Supervisor 动态拆解任务，通过 LangGraph `Send` 并行调度无依赖专家步骤
 - Research Agent 内部执行自纠错 RAG，Reviewer 负责事实一致性与引用覆盖校验
 - 双路召回：Milvus 语义 + 进程内 BM25 关键词
@@ -83,7 +83,7 @@ Enterprise Knowledge Copilot 是一个**企业级知识治理与智能问答平�
 - 对比修复前后 Recall、MRR、忠实度等指标，通过门禁后自动归档
 
 ### 📄 文档管理
-- 支持 PDF / DOCX / PPTX / XLSX / Markdown / 纯文本
+- 支持 PDF / DOCX / Markdown / 纯文本，并按类型执行独立清洗
 - MinIO 对象存储 + 缩略图预览
 - RabbitMQ 异步解析流水线
 - 租户 / 部门 / 角色 / 用户 / 文档可见性五维 ACL
@@ -152,7 +152,7 @@ src/copilot/
 ├── multi_agent/               # Supervisor + 专家 Agent 编排
 │   ├── engine.py             # 快路径 / Multi-Agent 入口
 │   ├── supervisor.py         # 规划、并行派发与结果综合
-│   └── experts/              # Research / Ops / Analyst / Reviewer
+│   └── experts/              # Research / Ops / Quality / Reviewer
 │
 ├── workers/                   # Consumer Worker + Outbox Dispatcher
 │
@@ -187,10 +187,10 @@ src/copilot/
 用户请求 → Capability Router
               ├─ 单一知识问答 → RAG 快路径
               ├─ 单一操作     → Ops Agent
-              ├─ 单一统计分析 → Analyst Agent
+              ├─ 单一统计分析 → Quality Agent
               └─ 复杂任务     → Supervisor
                                    ├─ 生成 1–5 步依赖计划
-                                   ├─ 并行派发 Research / Ops / Analyst / Reviewer
+                                   ├─ 并行派发 Research / Ops / Quality / Reviewer
                                    ├─ 高风险工具暂停并等待人工审批
                                    └─ 综合各 Agent 结果并流式输出
 ```

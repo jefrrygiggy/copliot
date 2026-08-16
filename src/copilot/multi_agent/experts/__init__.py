@@ -1,1 +1,1 @@
-"""Expert agents: Research, Ops, Analyst, Reviewer."""
+"""Expert capabilities: Research, Knowledge Ops, Quality, and Reviewer."""

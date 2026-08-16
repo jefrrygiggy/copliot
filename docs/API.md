@@ -253,7 +253,8 @@ The developer/operations surface uses:
 
 `POST /api/v1/documents/upload` — requires `document:write`, multipart form
 
-Allowed types: `pdf, docx, doc, txt, md, xlsx, pptx`
+Allowed types: `pdf, docx, txt, md`. Legacy binary `.doc`, spreadsheet and
+presentation formats are rejected before storage.
 
 Multipart fields:
 
@@ -295,6 +296,9 @@ Response:
     "file_size": 12,
     "file_type": "txt",
     "status": "PROCESSING",
+    "version": 1,
+    "active_version": 1,
+    "pending_version": 1,
     "created_at": "2026-06-10T10:00:00"
   }
 ]
@@ -303,6 +307,38 @@ Response:
 ## Document Detail
 
 `GET /api/v1/documents/{document_id}`
+
+The response includes `version` (the current ETag/latest revision),
+`active_version` (the revision currently served by retrieval), and nullable
+`pending_version`. It also returns `ETag: "{version}"` for the next conditional
+write.
+
+## Replace Document Content
+
+`PUT /api/v1/documents/{document_id}/content` — requires `document:write`,
+multipart form, and `If-Match: "{version}"`.
+
+The owner or an administrator submits the complete updated TXT/Markdown/DOCX/PDF
+file. The logical `document_id` and ACL are preserved. A unique immutable MinIO
+object and `document_versions` snapshot are staged with a database compare-and-
+swap; the active version remains searchable while the new version runs through
+parse → embed → index. Activation occurs only after indexing succeeds.
+
+```json
+{
+  "document_id": "uuid-string",
+  "version": 2,
+  "active_version": 1,
+  "pending_version": 2,
+  "status": "PROCESSING",
+  "changed": true
+}
+```
+
+The response carries `ETag: "2"`. Missing `If-Match` returns `428`; a stale
+ETag or an existing pending build returns `409`. Uploading bytes identical to
+the active source is an idempotent response with `changed=false` and no new
+version.
 
 ## Delete Document
 
@@ -359,7 +395,7 @@ Request:
 
 `strategy` is optional and persists the per-session RAG retrieval strategy
 (`null` or omitted = orchestrator auto-selects at the next RAG call). Valid
-values: `fast_faq | standard | procedural | deep_research | low_latency | high_accuracy`.
+values: `fast_faq | standard | deep_research`.
 
 Response (`200`):
 ```json
@@ -432,8 +468,27 @@ Request:
 }
 ```
 
+## Reprocess Document
+
+`POST /api/v1/documents/{document_id}/reprocess` — ADMIN only
+
+Rebuilds an `INDEXED`, `READY`, or `FAILED` document from its existing immutable
+MinIO `object_key`; the source file is not uploaded again. The service reserves
+a pending version and appends a fresh `document.parse` Outbox event. A healthy
+old active version continues serving until the rebuild activates. Events are
+processed only while their version exactly matches the current pending build.
+
+```json
+{
+  "status": "reprocessing",
+  "version": 4
+}
+```
+
+An in-flight document returns `409`; a missing/deleted document returns `404`.
+
 `latency_budget` is optional: `low | normal | unlimited`. Together with the
-rule-classified intent, complexity, and keywords it selects one of six
+rule-classified intent, complexity, and keywords it selects one of three
 deterministic strategies without an additional LLM call.
 
 ## Stream Chat (SSE)
@@ -511,7 +566,7 @@ Secrets and infrastructure endpoints are intentionally excluded from runtime set
 `POST /api/v1/rag/query?strategy=<name>` — requires `rag:query`
 
 Optional query parameter `strategy` overrides the orchestrator's auto-selection:
-`fast_faq` | `standard` | `procedural` | `deep_research` | `low_latency` | `high_accuracy`.
+`fast_faq` | `standard` | `deep_research`.
 When omitted, the orchestrator picks a strategy from the query's intent / complexity / latency budget.
 
 Request:
@@ -669,6 +724,14 @@ Request:
   "question": "报销流程是什么？",
   "ground_truth": "提交申请单 → 审批 → 财务支付",
   "expected_documents": [{"id": "doc-uuid"}],
+  "expected_evidence": [
+    {
+      "document_id": "doc-uuid",
+      "heading_path": ["费用制度", "报销审批"],
+      "element_type": "paragraph",
+      "required_text": ["直属负责人", "财务审核", "出纳付款"]
+    }
+  ],
   "category": "expense_policy"
 }
 ```
@@ -693,7 +756,11 @@ Response:
       "mrr": 1.0,
       "faithfulness": 0.85,
       "context_precision": 0.6,
-      "answer_relevancy": 0.4
+      "answer_relevancy": 0.4,
+      "evidence_recall_at_k": 1.0,
+      "evidence_precision_at_k": 0.5,
+      "evidence_mrr": 1.0,
+      "evidence_text_coverage": 1.0
     }
   ]
 }
@@ -715,6 +782,10 @@ Response:
   "faithfulness": 0.85,
   "context_precision": 0.6,
   "answer_relevancy": 0.4,
+  "evidence_recall_at_5": 0.9,
+  "evidence_precision_at_5": 0.6,
+  "evidence_mrr": 0.85,
+  "evidence_text_coverage": 0.92,
   "total_evaluations": 5
 }
 ```

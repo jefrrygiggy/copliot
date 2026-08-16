@@ -113,6 +113,7 @@ def _cache_key(
     *,
     tenant_id: str = "default",
     acl_fingerprint: str = DEFAULT_STRATEGY,
+    corpus_version: str | None = None,
     strategy: str = DEFAULT_STRATEGY,
 ) -> str:
     """Backward-compatible thin wrapper around :func:`build_cache_key`.
@@ -123,6 +124,7 @@ def _cache_key(
         question,
         tenant_id=tenant_id,
         acl_fingerprint=acl_fingerprint,
+        corpus_version=corpus_version,
         strategy=strategy,
     )
 
@@ -132,6 +134,7 @@ async def get_cached_result(
     *,
     tenant_id: str = "default",
     acl_fingerprint: str = DEFAULT_STRATEGY,
+    corpus_version: str | None = None,
     strategy: str = DEFAULT_STRATEGY,
 ) -> dict[str, Any] | None:
     """Get cached RAG result for a question under the given ACL scope.
@@ -147,6 +150,7 @@ async def get_cached_result(
             question,
             tenant_id=tenant_id,
             acl_fingerprint=acl_fingerprint,
+            corpus_version=corpus_version,
             strategy=strategy,
         )
         data = await redis_client.client.get(key)
@@ -177,6 +181,7 @@ async def set_cached_result(
     *,
     tenant_id: str = "default",
     acl_fingerprint: str = DEFAULT_STRATEGY,
+    corpus_version: str | None = None,
     strategy: str = DEFAULT_STRATEGY,
 ) -> None:
     """Cache a RAG result under the given ACL/tenant/strategy scope."""
@@ -185,6 +190,7 @@ async def set_cached_result(
             question,
             tenant_id=tenant_id,
             acl_fingerprint=acl_fingerprint,
+            corpus_version=corpus_version,
             strategy=strategy,
         )
         await redis_client.client.set(key, json.dumps(result), ex=CACHE_TTL)

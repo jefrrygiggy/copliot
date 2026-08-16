@@ -14,7 +14,7 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from llama_index.core.schema import (
@@ -42,6 +42,7 @@ def _make_nws(
     role_ids: str = "r1",
     title: str = "T",
     filename: str = "f.txt",
+    document_version: int = 1,
 ) -> NodeWithScore:
     """Build a NodeWithScore that _node_to_dict can map to the contract dict."""
     node = TextNode(
@@ -53,6 +54,7 @@ def _make_nws(
             "role_ids": role_ids,
             "title": title,
             "filename": filename,
+            "document_version": document_version,
         },
     )
     return NodeWithScore(node=node, score=score)
@@ -64,10 +66,24 @@ def patched_retriever():
     aembed = AsyncMock(return_value=[0.1, 0.2, 0.3])
     milvus = AsyncMock(return_value=[])
     bm25 = AsyncMock(return_value=[])
+    active_versions = AsyncMock(
+        return_value={
+            "doc1": 1,
+            "doc2": 1,
+            "doc-shared": 1,
+            "doc-m": 1,
+            "doc-e": 1,
+        }
+    )
     with (
         patch.object(rmod, "aembed_query", new=aembed),
         patch.object(rmod, "_milvus_aretrieve", new=milvus),
         patch.object(rmod, "_bm25_aretrieve", new=bm25),
+        patch.object(
+            rmod,
+            "_load_active_document_versions",
+            new=active_versions,
+        ),
     ):
         yield aembed, milvus, bm25
 
@@ -94,6 +110,7 @@ class TestAretrieveOutputShape:
             "score",
             "source",
             "document_id",
+            "document_version",
             "department_ids",
             "role_ids",
             "title",
@@ -102,6 +119,13 @@ class TestAretrieveOutputShape:
             "parent_chunk_id",
             "chunk_strategy",
             "section_title",
+            "heading_path",
+            "element_ids",
+            "element_types",
+            "page_start",
+            "page_end",
+            "token_count",
+            "parser",
         }
         assert set(out[0].keys()) == expected_keys
 
@@ -111,6 +135,7 @@ class TestAretrieveOutputShape:
         # source == document_id (CONTRACT B)
         assert out[0]["source"] == "doc1"
         assert out[0]["document_id"] == "doc1"
+        assert out[0]["document_version"] == 1
         # department_ids / role_ids are lists, split from the comma-joined string
         assert out[0]["department_ids"] == ["d1", "d2"]
         assert out[0]["role_ids"] == ["r1"]
@@ -179,6 +204,83 @@ class TestACLPreFilter:
         assert milvus_args[3] == ["doc1", "doc2"]  # 4th positional arg
         bm25_args, _ = bm25.await_args
         assert bm25_args[2] == ["doc1", "doc2"]  # 3rd positional arg
+
+
+# ---------------------------------------------------------------------------
+# Active document version isolation
+# ---------------------------------------------------------------------------
+
+
+class TestActiveVersionIsolation:
+    async def test_active_snapshot_requires_indexed_status_and_acl(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = [("doc1", 2)]
+        session.execute.return_value = result
+
+        class SessionContext:
+            async def __aenter__(self):
+                return session
+
+            async def __aexit__(self, *exc):
+                return False
+
+        with patch(
+            "copilot.infrastructure.database.connection.async_session_factory",
+            return_value=SessionContext(),
+        ):
+            versions = await rmod._load_active_document_versions(["doc1"])
+
+        statement = session.execute.await_args.args[0]
+        params = statement.compile().params
+        assert versions == {"doc1": 2}
+        assert set(params["status_1"]) == {"INDEXED", "READY"}
+        assert params["id_1"] == ["doc1"]
+
+    async def test_no_indexed_active_documents_short_circuits_fail_closed(
+        self, patched_retriever
+    ) -> None:
+        aembed, milvus, bm25 = patched_retriever
+        with patch.object(
+            rmod,
+            "_load_active_document_versions",
+            new=AsyncMock(return_value={}),
+        ):
+            out = await HybridLlamaRetriever().aretrieve("query")
+
+        assert out == []
+        aembed.assert_not_awaited()
+        milvus.assert_not_awaited()
+        bm25.assert_not_awaited()
+
+    async def test_old_and_pending_versions_are_removed_before_fusion(
+        self, patched_retriever
+    ) -> None:
+        _aembed, milvus, bm25 = patched_retriever
+        milvus.return_value = [
+            _make_nws("active", "doc1", document_version=1),
+            _make_nws("old", "doc1", document_version=0),
+            _make_nws("pending", "doc1", document_version=2),
+        ]
+        bm25.return_value = [
+            _make_nws("old-bm25", "doc1", document_version=0),
+        ]
+
+        out = await HybridLlamaRetriever().aretrieve("query")
+
+        assert [row["id"] for row in out] == ["active"]
+
+    async def test_missing_version_metadata_fails_closed(
+        self, patched_retriever
+    ) -> None:
+        _aembed, milvus, _bm25 = patched_retriever
+        node = _make_nws("unversioned", "doc1")
+        node.node.metadata.pop("document_version")
+        milvus.return_value = [node]
+
+        out = await HybridLlamaRetriever().aretrieve("query")
+
+        assert out == []
 
 
 # ---------------------------------------------------------------------------

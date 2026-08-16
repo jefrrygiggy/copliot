@@ -68,7 +68,7 @@ async def test_admin_updates_setting_and_new_session_uses_it(
             "updates": [
                 {
                     "key": "default_rag_strategy",
-                    "value": "high_accuracy",
+                    "value": "deep_research",
                     "expected_version": 0,
                 }
             ]
@@ -82,7 +82,7 @@ async def test_admin_updates_setting_and_new_session_uses_it(
         json={"title": "runtime setting"},
     )
     assert session.status_code == 200, session.text
-    assert session.json()["strategy"] == "high_accuracy"
+    assert session.json()["strategy"] == "deep_research"
 
 
 async def test_non_admin_cannot_update_settings(client: AsyncClient) -> None:

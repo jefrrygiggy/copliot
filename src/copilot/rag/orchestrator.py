@@ -65,18 +65,6 @@ STANDARD = RAGStrategy(
     max_chunks_per_document=2,
 )
 
-PROCEDURAL = RAGStrategy(
-    name="procedural",
-    retrieval_mode="hybrid",
-    use_rerank=True,
-    top_k_retrieval=25,
-    top_k_rerank=10,
-    use_cache=True,
-    verification_level="full",
-    max_context_tokens=4000,
-    max_chunks_per_document=2,
-)
-
 DEEP_RESEARCH = RAGStrategy(
     name="deep_research",
     retrieval_mode="hybrid",
@@ -89,34 +77,10 @@ DEEP_RESEARCH = RAGStrategy(
     max_chunks_per_document=2,
 )
 
-LOW_LATENCY = RAGStrategy(
-    name="low_latency",
-    retrieval_mode="hybrid",
-    use_rerank=True,
-    top_k_retrieval=8,
-    top_k_rerank=5,
-    use_cache=True,
-    verification_level="none",
-    max_context_tokens=2000,
-    max_chunks_per_document=1,
-)
-
-HIGH_ACCURACY = RAGStrategy(
-    name="high_accuracy",
-    retrieval_mode="hybrid",
-    use_rerank=True,
-    top_k_retrieval=40,
-    top_k_rerank=15,
-    use_cache=False,
-    verification_level="full",
-    max_context_tokens=6000,
-    max_chunks_per_document=2,
-)
-
-# Map of override name → strategy (for API ``?strategy=high_accuracy``)
+# Three public execution profiles. Intent, complexity, keywords and latency
+# still influence routing; they do not multiply into separate public tiers.
 STRATEGY_MAP: dict[str, RAGStrategy] = {
-    s.name: s
-    for s in (FAST_FAQ, STANDARD, DEEP_RESEARCH, PROCEDURAL, LOW_LATENCY, HIGH_ACCURACY)
+    strategy.name: strategy for strategy in (FAST_FAQ, STANDARD, DEEP_RESEARCH)
 }
 
 
@@ -189,7 +153,8 @@ class RAGOrchestrator:
             Query complexity (simple / moderate / complex), classified by the
             deterministic rule router before graph invocation.
         latency_budget:
-            "low" forces ``LOW_LATENCY``. "unlimited" allows deep research.
+            "low" forces the compact ``FAST_FAQ`` profile. "unlimited"
+            permits ``DEEP_RESEARCH`` for complex questions.
         strategy_name:
             Explicit override (from ``?strategy=`` query param) wins over
             auto-selection when the name is known.
@@ -200,7 +165,7 @@ class RAGOrchestrator:
 
         # 2. Latency budget shortcut
         if latency_budget == "low":
-            return LOW_LATENCY
+            return FAST_FAQ
 
         # 3. Chat / ambiguous intents — no retrieval needed, skip orchestrator
         if intent in ("chat", "ambiguous"):
@@ -210,14 +175,14 @@ class RAGOrchestrator:
         if complexity == "simple":
             return self._refine_faq(question)
         if complexity == "complex":
-            return HIGH_ACCURACY if latency_budget == "unlimited" else DEEP_RESEARCH
+            return DEEP_RESEARCH
 
         # 5. Complexity == "moderate" — keyword-based refinement
         q = question.lower()
         if any(w in q for w in self._COMPARE_WORDS):
             return DEEP_RESEARCH
         if any(w in q for w in self._PROCEDUAL_WORDS):
-            return PROCEDURAL
+            return STANDARD
         if any(w in q for w in self._DEFINITION_WORDS):
             return STANDARD
         if any(w in q for w in self._FAQ_WORDS):

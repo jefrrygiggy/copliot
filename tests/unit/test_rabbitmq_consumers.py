@@ -100,6 +100,66 @@ class FakeRepo:
         self.status = target_val
 
 
+class VersionedRepo(FakeRepo):
+    """Pending/active version fake matching the version repository contract."""
+
+    def __init__(self, *, pending_version: int | None = 2, active_version: int = 1) -> None:
+        super().__init__()
+        self.pending_version = pending_version
+        self.active_version = active_version
+        self.version_status = "PROCESSING"
+        self.version_errors: list[str | None] = []
+        self.activated: list[int] = []
+
+    async def is_version_processable(self, document_id: str, version: int) -> bool:
+        return self.pending_version == version and self.version_status not in {
+            "FAILED",
+            "CANCELLED",
+        }
+
+    async def delete_chunks(
+        self, document_id: str, document_version: int | None = None
+    ) -> None:
+        assert document_version is not None
+        self.deleted_calls.append(f"{document_id}:v{document_version}")
+        self.chunks = [
+            chunk
+            for chunk in self.chunks
+            if int(getattr(chunk, "document_version", 1)) != document_version
+        ]
+
+    async def get_chunks_for_version(
+        self, document_id: str, version: int
+    ) -> list[Any]:
+        return [
+            chunk
+            for chunk in self.chunks
+            if chunk.document_id == document_id
+            and int(getattr(chunk, "document_version", 1)) == version
+        ]
+
+    async def update_version_status(
+        self,
+        document_id: str,
+        version: int,
+        status: Any,
+        *,
+        error: str | None = None,
+    ) -> None:
+        assert self.pending_version == version
+        value = status.value if hasattr(status, "value") else str(status)
+        self.version_status = value
+        self.version_errors.append(error)
+
+    async def activate_version(self, document_id: str, version: int) -> None:
+        assert self.pending_version == version
+        assert self.version_status == "INDEXED"
+        self.active_version = version
+        self.pending_version = None
+        self.version_status = "INDEXED"
+        self.activated.append(version)
+
+
 class FakeStorage:
     def __init__(self, data: bytes = b"hello world") -> None:
         self.data = data
@@ -144,6 +204,17 @@ class FakeIngestor:
 
     async def ingest_nodes(self, nodes: list[Any]) -> None:
         self.ingested.extend(nodes)
+
+
+class VersionedIngestor(FakeIngestor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.deleted_versions: list[tuple[str, int]] = []
+
+    async def delete_document_version_from_stores(
+        self, document_id: str, document_version: int
+    ) -> None:
+        self.deleted_versions.append((document_id, document_version))
 
 
 class FakeOutbox:
@@ -235,6 +306,14 @@ def _envelope(
         "correlation_id": "corr-1",
         "payload": payload or {},
     }
+
+
+def _versioned_chunk(
+    chunk_id: str, document_id: str, version: int, index: int, text: str
+) -> FakeChunk:
+    chunk = FakeChunk(chunk_id, document_id, index, text)
+    chunk.document_version = version
+    return chunk
 
 
 def _make_parse_consumer(
@@ -444,6 +523,33 @@ async def test_parse_redelivery_converges_on_same_chunks() -> None:
     assert indices == list(range(len(indices)))
 
 
+@pytest.mark.asyncio
+async def test_parse_v2_replaces_only_pending_chunks_and_preserves_active_v1() -> None:
+    repo = VersionedRepo()
+    active_chunk = _versioned_chunk("active-c1", "doc-1", 1, 0, "active")
+    obsolete_pending = _versioned_chunk("pending-c1", "doc-1", 2, 0, "obsolete")
+    repo.chunks = [active_chunk, obsolete_pending]
+    outbox = FakeOutbox()
+    consumer = _make_parse_consumer(repo, outbox, FakeStorage(b"replacement text"))
+
+    await consumer._parse_document(
+        _envelope(
+            event_id="parse-v2",
+            document_version=2,
+            payload={"object_key": "v2", "file_type": "txt"},
+        )
+    )
+
+    assert repo.deleted_calls == ["doc-1:v2"]
+    assert active_chunk in repo.chunks
+    assert obsolete_pending not in repo.chunks
+    assert all(
+        int(getattr(chunk, "document_version", 0)) == 2
+        for chunk in repo.chunks
+        if chunk is not active_chunk
+    )
+
+
 # ---------------------------------------------------------------------------
 # Embed consumer
 # ---------------------------------------------------------------------------
@@ -539,6 +645,37 @@ async def test_embed_rerun_rewrites_same_cached_embeddings() -> None:
 
     # Same embeddings keyed by chunk_hash (idempotent cache overwrite).
     assert cache.store == cached_first
+
+
+@pytest.mark.asyncio
+async def test_embed_rejects_chunk_from_another_version() -> None:
+    repo = VersionedRepo()
+    repo.chunks = [_versioned_chunk("v1-c1", "doc-1", 1, 0, "old")]
+    outbox = FakeOutbox()
+    embedder = FakeEmbedder()
+    factory = FakeSessionFactory(repo, outbox)
+    consumer = EmbeddingConsumer(
+        session_factory=factory,
+        outbox_repo_factory=lambda session: outbox,
+        document_repo_factory=lambda session: repo,
+        embedder=embedder,
+        cache=FakeCache(),
+    )
+
+    with pytest.raises(ValueError, match="belongs to version 1, not 2"):
+        await consumer._generate_embeddings(
+            _envelope(
+                event_id="embed-cross-version",
+                document_version=2,
+                event_type="document.embed",
+                payload={"chunk_ids": ["v1-c1"]},
+            )
+        )
+
+    assert embedder.calls == []
+    assert outbox.appended == []
+    assert repo.active_version == 1
+    assert repo.version_status == "FAILED"
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +834,53 @@ async def test_index_no_chunks_advances_and_completes() -> None:
     assert repo.transitions == [("PROCESSING", "INDEXING"), ("INDEXING", "INDEXED")]
     assert outbox.recorded == [("idx-empty", "doc-1", "document.index")]
     assert ingestor.ingested == []
+
+
+@pytest.mark.asyncio
+async def test_index_v2_replaces_only_v2_vectors_then_atomically_activates() -> None:
+    repo = VersionedRepo()
+    repo.chunks = [_versioned_chunk("v2-c1", "doc-1", 2, 0, "new")]
+    outbox = FakeOutbox()
+    ingestor = VersionedIngestor()
+    consumer = _make_index_consumer(
+        repo, outbox, FakeEmbedder(), FakeCache(), ingestor
+    )
+
+    await consumer._build_index(
+        _envelope(
+            event_id="index-v2",
+            document_version=2,
+            event_type="document.index",
+            payload={"chunk_ids": ["v2-c1"]},
+        )
+    )
+
+    assert ingestor.deleted_versions == [("doc-1", 2)]
+    assert ingestor.deleted == []
+    assert repo.activated == [2]
+    assert repo.active_version == 2
+    assert repo.pending_version is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pending_version_ignores_late_events() -> None:
+    repo = VersionedRepo(pending_version=None, active_version=1)
+    repo.chunks = [_versioned_chunk("active-c1", "doc-1", 1, 0, "active")]
+    outbox = FakeOutbox()
+    storage = FakeStorage(b"late")
+    consumer = _make_parse_consumer(repo, outbox, storage)
+
+    await consumer._parse_document(
+        _envelope(
+            event_id="late-v2",
+            document_version=2,
+            payload={"object_key": "late", "file_type": "txt"},
+        )
+    )
+
+    assert storage.download_calls == []
+    assert repo.deleted_calls == []
+    assert repo.active_version == 1
 
 
 @pytest.mark.asyncio

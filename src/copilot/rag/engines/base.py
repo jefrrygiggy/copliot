@@ -40,6 +40,7 @@ class RAGEngine(Protocol):
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> RAGResult:
@@ -55,6 +56,7 @@ class RAGEngine(Protocol):
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         security_context_snapshot: dict[str, Any] | None = None,
         latency_budget: str = "normal",
     ) -> AsyncIterator[RAGStreamEvent]:

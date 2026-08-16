@@ -64,4 +64,10 @@ class IntentAnalysisNode:
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         question = state.get("question", "")
-        return {**state, "intent": classify_intent_by_rule(question)}
+        forced_intent = state.get("metadata", {}).get("forced_intent")
+        intent = (
+            forced_intent
+            if forced_intent in {"knowledge", "chat", "ambiguous", "action_required"}
+            else classify_intent_by_rule(question)
+        )
+        return {**state, "intent": intent}

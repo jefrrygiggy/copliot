@@ -38,13 +38,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 # Application DTOs returned at the repository boundary. Importing them here
 # keeps the port signatures self-contained without pulling in ORM models.
 from copilot.application.auth.dto import DepartmentDTO, PermissionDTO, RoleDTO, UserDTO
 from copilot.application.chat.dto import ChatMessageDTO, ChatSessionDTO
-from copilot.application.document.dto import DocumentACLDTO, DocumentDTO
+from copilot.application.document.dto import DocumentACLDTO, DocumentDTO, DocumentVersionDTO
 from copilot.application.system_settings.dto import SystemSettingDTO
 
 # Re-export the authoritative storage/publish ports so application code imports
@@ -200,6 +200,38 @@ class DocumentRepositoryPort(Protocol):
     async def count_documents(self) -> int: ...
 
     async def update_document(self, doc: DocumentDTO) -> DocumentDTO: ...
+
+    # Keep newly added version methods type-visible without widening the
+    # runtime-checkable legacy protocol. Existing lightweight test/application
+    # fakes remain structurally compatible while concrete production adapters
+    # expose the full versioned surface.
+    if TYPE_CHECKING:
+        async def ensure_version(self, version: DocumentVersionDTO) -> DocumentVersionDTO: ...
+
+        async def get_version(self, document_id: str, version: int) -> DocumentVersionDTO | None: ...
+
+        async def get_pending_version(self, document_id: str) -> DocumentVersionDTO | None: ...
+
+        async def stage_content_update(
+            self,
+            document_id: str,
+            expected_version: int,
+            version: DocumentVersionDTO,
+        ) -> DocumentDTO: ...
+
+        async def set_version_status(
+            self,
+            document_id: str,
+            version: int,
+            status: str,
+            error: str | None = None,
+        ) -> None: ...
+
+        async def is_version_processable(self, document_id: str, version: int) -> bool: ...
+
+        async def activate_version(self, document_id: str, version: int) -> DocumentDTO: ...
+
+        async def get_corpus_version(self, tenant_id: str) -> int: ...
 
     async def update_status(self, doc_id: str, status: str) -> None: ...
 
@@ -368,6 +400,7 @@ class RagEnginePort(Protocol):
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         latency_budget: str = "normal",
     ) -> Any:
         """Run the RAG pipeline and return a ``RAGResult``-shaped object."""
@@ -381,6 +414,7 @@ class RagEnginePort(Protocol):
         *,
         tenant_id: str = "default",
         acl_fingerprint: str = "default",
+        corpus_version: str | None = None,
         latency_budget: str = "normal",
     ) -> AsyncIterator[Any]:
         """Emit ``RAGStreamEvent``-shaped structured events while streaming."""

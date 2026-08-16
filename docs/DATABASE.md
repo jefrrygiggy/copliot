@@ -100,12 +100,41 @@ These are data mappings and require no schema migration.
 | filename       | VARCHAR(255) |                                            |
 | object_key     | VARCHAR(500) | MinIO object key                           |
 | file_size      | BIGINT       | Default 0                                  |
-| file_type      | VARCHAR(50)  |                                            |
+| file_type      | VARCHAR(50)  | `pdf`, `docx`, `txt`, or `md`              |
 | document_hash  | VARCHAR(64)  | SHA-256, default ""                        |
 | upload_user_id | String(36)   | FK → users.id                              |
-| status         | VARCHAR(50)  | UPLOADING, PROCESSING, READY, FAILED       |
+| status         | VARCHAR(50)  | Status of the active projection (`UPLOADING` through `INDEXED`/`READY`, `FAILED`, `DELETED`) |
+| version        | INT          | Monotonic latest revision and HTTP ETag   |
+| active_version | INT          | Revision currently visible to retrieval   |
+| pending_version | INT         | Nullable revision being built side-by-side |
+| retry_count    | INT          | Bounded manual retry counter               |
 | created_at     | TIMESTAMP    | Auto-generated                             |
 | updated_at     | TIMESTAMP    | Auto-updated                               |
+
+`documents` is the logical identity and current serving projection. Content
+history is immutable in `document_versions`; staging changes only `version` and
+`pending_version`, while activation copies the successful snapshot and switches
+`active_version` in one transaction.
+
+## document_versions
+
+| Field | Type | Description |
+| --- | --- | --- |
+| id | String(36) | Primary key, UUID |
+| document_id | String(36) | FK → documents |
+| version | INT | Business revision; unique with `document_id` |
+| title / filename | VARCHAR | Metadata snapshot |
+| object_key | VARCHAR(500) | Immutable MinIO object for this revision |
+| file_size / file_type / document_hash | scalar | Source identity snapshot |
+| status | VARCHAR(50) | Build status (`PROCESSING`, `INDEXING`, `INDEXED`, `FAILED`) |
+| parser_version / chunker_version / embedding_version | VARCHAR(100) | Reproducibility provenance |
+| error | TEXT | Nullable build failure detail |
+| created_at / updated_at | TIMESTAMP | Audit timestamps |
+
+Staging is a CAS on `(documents.id, documents.version=If-Match,
+pending_version IS NULL)`. A failed build clears the pending pointer but keeps
+the failed immutable row and monotonic latest ETag, so a retry creates the next
+revision and late messages cannot revive the failed revision.
 
 ## document_acl
 
@@ -130,14 +159,32 @@ MySQL's NULL-distinct composite-key behavior.
 | ----------- | ----------- | ------------------ |
 | id          | String(36)  | Primary key, UUID  |
 | document_id | String(36)  | FK → documents     |
+| document_version | INT | Owning immutable document revision |
 | chunk_index | INT         |                    |
 | chunk_text  | TEXT        |                    |
 | chunk_hash  | VARCHAR(64) | Default ""         |
 | chunk_type | VARCHAR(20) | `parent` context container or retrievable `child` |
 | parent_chunk_id | String(36) | Nullable self FK → document_chunks.id |
 | chunk_strategy | VARCHAR(40) | Chunking strategy provenance |
-| chunk_metadata | JSON | Section title and parent/child ordinals |
+| chunk_metadata | JSON | Heading path, element IDs/types, page range, parser, token count and parent/child ordinals |
 | created_at  | TIMESTAMP   | Auto-generated     |
+
+The idempotency key is unique on
+`(document_id, document_version, chunk_index)`. Parse/delete operations are
+always version-scoped; old active chunks are not removed while a replacement is
+being built.
+
+## tenant_corpus_versions
+
+| Field | Type | Description |
+| --- | --- | --- |
+| id | String(36) | Primary key, UUID |
+| tenant_id | String(36) | Unique tenant |
+| corpus_version | INT | Monotonic RAG cache generation |
+| created_at / updated_at | TIMESTAMP | Audit timestamps |
+
+Activation increments this counter in the same transaction as the active
+pointer switch. RAG cache keys therefore miss naturally after publication.
 
 ---
 
@@ -268,7 +315,8 @@ Each row is one idempotent failure observation contributing to a merged gap.
 | id                 | String(36) | Primary key, UUID |
 | question           | TEXT       |                   |
 | ground_truth       | TEXT       |                   |
-| expected_documents | JSONB      | Default []        |
+| expected_documents | JSON       | Stable document-level qrels, default [] |
+| expected_evidence  | JSON       | Stable document/heading/page/element/text evidence locators; never volatile Chunk IDs |
 | tenant_id          | String(36) | Tenant scope      |
 | category           | String(100)| Evaluation slice  |
 
@@ -284,10 +332,19 @@ Each row is one idempotent failure observation contributing to a merged gap.
 | context_precision | FLOAT      | Default 0.0            |
 | answer_relevancy  | FLOAT      | Default 0.0            |
 | completeness      | FLOAT      | Default 0.0            |
+| evidence_recall_at_k | FLOAT   | Gold evidence units covered by top-K chunks |
+| evidence_precision_at_k | FLOAT | Returned chunks matching gold evidence |
+| evidence_mrr      | FLOAT      | Reciprocal rank of first evidence chunk |
+| evidence_text_coverage | FLOAT | Required evidence phrases covered by top-K |
 | knowledge_gap_id  | String(36) | Optional FK → knowledge_gaps for remediation audit |
 | run_phase         | VARCHAR(30)| GENERAL, BASELINE or POST_REMEDIATION |
 | created_at        | TIMESTAMP  | Auto-generated         |
 | updated_at        | TIMESTAMP  | Auto-updated           |
+
+Evidence-level fields are introduced by
+`c4e6a8b0d2f4_add_evidence_level_evaluation`. Evidence truth is stable across
+re-chunking and therefore uses document keys, heading paths, pages, element
+locators and required source text rather than generated chunk IDs.
 
 ---
 

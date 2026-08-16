@@ -109,12 +109,6 @@ ALLOWED_MIME_TYPES: dict[str, set[str]] = {
     "docx": {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     },
-    "xlsx": {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    },
-    "pptx": {
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    },
     "txt": {"text/plain"},
     "md": {"text/markdown", "text/x-markdown"},
 }
@@ -126,9 +120,8 @@ ALLOWED_MIME_TYPES: dict[str, set[str]] = {
 MAGIC_SIGNATURES: dict[str, tuple[bytes, ...]] = {
     "pdf": (b"%PDF",),
     "docx": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
-    "xlsx": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
-    "pptx": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
-    # text types have no fixed magic; they are validated by decode-ability only.
+    # Text types have no fixed magic. Encoding is resolved later by their
+    # dedicated parser after the bounded upload has passed size/MIME checks.
 }
 
 # Zip-bomb caps. A zip-based archive is rejected when it has more than

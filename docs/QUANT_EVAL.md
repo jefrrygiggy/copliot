@@ -1,12 +1,15 @@
-# 量化测试方案（多 Agent 并行）
+# RAG 回归与切片量化评测
 
-对 RAG 系统做端到端量化评测，用 **Workflow 多 subagent 并行**执行，输出可对比的量化报告。
+固定数据集、语料、ACL、模型、检索参数和缓存条件，对修改前 Baseline 与修改后 Candidate
+执行同口径回归。策略档位只是可选运行参数，评测的核心是判断一次解析、切片、检索、Prompt
+或工作流修改是否带来可复现提升，并定位发生回退的业务类别和证据类型。
 
 ## 1. 测试目标
 
-- **横向**：6 个 RAG 策略 A/B 对比（`fast_faq` / `standard` / `procedural` / `deep_research` / `low_latency` / `high_accuracy`）
-- **纵向**：11 个业务类别分解（HR、财务、IT、安全、研发、采购、客户成功等）
-- **4 维度指标**：检索质量 + 生成质量 + 校验层 + 性能成本
+- **版本对照**：相同输入下比较 Baseline 与 Candidate 的指标 Delta
+- **问题定位**：按业务类别、文档格式和证据类型（段落、列表、表格、跨章节）分解
+- **质量约束**：检索质量 + 生成质量 + 校验层 + 性能成本
+- **切片专项**：解析完整性 + Chunk 结构健康度 + 证据级检索质量
 
 ## 2. 指标体系（4 维 × 13 指标）
 
@@ -19,6 +22,10 @@
 | | `mrr@5` | 平均倒数排名（标准 IR） | 否 |
 | | `ndcg@5` | 折损累计增益（标准 IR） | 否 |
 | | `precision@5` | doc-level 精度（标准 IR） | 否 |
+| | `evidence_recall@5` | 稳定证据单元进入 top-5 的比例 | 否 |
+| | `evidence_precision@5` | top-5 Chunk 中匹配证据定位的比例 | 否 |
+| | `evidence_mrr@5` | 首个正确证据 Chunk 的倒数排名 | 否 |
+| | `evidence_text_coverage@5` | 必需证据短语在 top-5 中的覆盖率 | 否 |
 | B 生成质量 | `faithfulness` | LLM-as-judge（Claude 裁判） | 是 |
 | | `answer_relevancy` | LLM-as-judge | 是 |
 | | `completeness` | LLM-as-judge | 是 |
@@ -30,9 +37,10 @@
 | D 性能成本 | `latency_ms` (p50/p95) | 单调时钟计时 | 否 |
 | | `token_usage` | `count_tokens` | 否 |
 
-> **两套检索指标的关系**：`keyword_recall/precision` 是 chunk-level 关键词代理（确定性、不依赖标注）；
+> **三套检索指标的关系**：`keyword_recall/precision` 是低成本关键词代理；
 > `recall@5 / mrr@5 / ndcg@5 / precision@5` 是 **doc-level 标准 IR 指标**，依赖 golden_dataset 的
-> `expected_documents` 人工标注（见 §A2）。两者互补：前者用于无标注时的回归监控，后者用于衡量真实排序质量。
+> `expected_documents` 人工标注；`evidence_*` 使用稳定证据定位，专门比较不同切片方案。
+> 文档级命中可能在两套切片上同时饱和，只有证据级指标能区分标题丢失、表格截断和上下文噪声。
 >
 > **`retrieval_score_avg` ≠ `context_precision`（命名澄清）**：前者是 top-5 检索片段**原始 score 的均值**，
 > 是诊断性数字（尺度依赖后端：BM25≈7-9、cosine≈0.3、RRF≈0.5、rerank 0-1），跨策略不可比，**不设阈值、不进 gate**。
@@ -62,9 +70,28 @@
 - `quant_eval.py` 在每个切片的 `experiment.dataset` 中记录数据集 SHA-256、题数和完整 case ID 列表，前后对比必须三者一致。
 - `rag_tech_guide` 为纯 distractor（0 题期望），用于检验检索器区分相关/不相关文档的能力。
 
-**ablation 开关**：`HYBRID_RETRIEVAL_ENABLED`（默认 `true`）。生产恒为 hybrid（Milvus 稠密 + PostgreSQL 语料上的进程内 BM25，RRF 融合）；
+**ablation 开关**：`HYBRID_RETRIEVAL_ENABLED`（默认 `true`）。生产恒为 hybrid（Milvus 稠密 + MySQL 语料上的进程内 BM25，RRF 融合）；
 置 `false` 时 retriever 退化为 dense-only（仅 Milvus、原始余弦排序、无 BM25 leg、无 RRF），专用于量化 ablation——
 测量 hybrid+RRF 相对纯向量检索的 IR 增益，为 "为什么用 hybrid" 提供数据支撑。该 flag 不得在生产环境置 false。
+
+### A3. 证据级切片评测
+
+`expected_evidence` 不保存 Chunk ID，因为重切片后 Chunk ID 必然变化。它使用稳定定位：
+
+```json
+{
+  "document_key": "expense_travel_policy",
+  "heading_path": ["费用报销制度", "交通与住宿标准"],
+  "page": 3,
+  "element_type": "table",
+  "required_text": ["P7-P8", "一等座", "800 元/晚"]
+}
+```
+
+专项数据集为 `tests/evaluation/datasets/chunking_dataset.jsonl`，覆盖表格、列表、嵌套标题、
+跨段落和跨章节问题。运行时通过 `quant_eval.py --dataset .../chunking_dataset.jsonl` 选择。
+同一批 MinIO 原文件分别建立 Baseline/Candidate 语料版本，固定 Embedding、BM25、RRF、Reranker、
+TopK、ACL和冷缓存后比较。报告中的 `retrieval_evidence` 只统计带 `expected_evidence` 的题目。
 
 ### 阈值（target / min_acceptable）
 
@@ -80,6 +107,9 @@
 | context_precision (gen, LLM 裁判) | 0.75 | 0.55 |
 | grounded_ratio | 0.70 | 0.50 |
 | citation_coverage | 0.60 | 0.40 |
+| evidence_recall@5 | 0.85 | 0.70 |
+| evidence_precision@5 | 0.60 | 0.40 |
+| evidence_text_coverage@5 | 0.80 | 0.60 |
 
 达标判定：`gate(metric, value)` -> `PASS` / `WARN` / `FAIL`。IR 指标（recall/mrr/ndcg@5）当前不进 gate（仅展示），因其高度依赖语料规模与难度，硬阈值在小语料上无意义。
 `retrieval_score_avg` 同样不进 gate（`gate` 返回 `N/A`）——它是原始检索 score 均值，非精度指标；上表的
@@ -92,28 +122,29 @@
 - 评测器在开始计时前调用 `LangGraphRAGEngine.prepare()`，完成图编译、jieba、tokenizer 和 Milvus 客户端预热。P50/P95 因此代表应用通过 Readiness 后的请求延迟，不混入进程启动耗时。
 - 冷缓存前后对比必须使用新的 `RAG_CORPUS_VERSION`，并确认切片内 `cache_hit=false`，避免复用修复前答案。
 
-## 3. 测试矩阵
+## 3. 回归矩阵
 
-- 策略轴：6 个
-- 数据轴：`tests/evaluation/datasets/golden_dataset.jsonl`（35 题，11 类别）
-- 笛卡尔积：**6 × 35 = 210 次 RAG 查询**
+- 日常修改：固定标准运行配置，执行35题端到端集和切片专项集的 Baseline/Candidate 对照。
+- 发布前：再按当前三档运行配置复测，检查是否存在局部档位回退；档位不是主报告维度。
+- 切片改造：同一原始文档建立两个独立语料版本，禁止覆盖 Baseline 后再比较。
 
 ## 4. 工具链
 
 | 文件 | 作用 |
 |------|------|
-| `src/copilot/application/evaluation/metrics.py` | 纯函数指标计算（无 IO / 无 LLM），可单测可复用 |
+| `src/copilot/application/evaluation/metrics.py` | 文档级、生成、验证、性能指标聚合 |
+| `src/copilot/application/evaluation/chunk_metrics.py` | 证据级检索和 Chunk 结构健康指标 |
 | `src/copilot/application/evaluation/llm_judge.py` | LLM-as-judge 4 维裁判 + `judge_metadata()` 裁判模型溯源（P1-3）+ `JUDGE_PROMPT_VERSION` |
 | `scripts/quant_eval.py` | 单切片执行器：asyncio 并发、直连 `engine.query`、输出 JSON；每切片写 `experiment` 元数据（P1-4）。CLI: `--strategy/--categories/--concurrency/--out/--dry-run/--all-strategies` |
 | `scripts/quant_judge_run.py` | 跑 LLMJudge → `judged.json`：写 `judge_meta` 头（裁判模型/provider/base_url/temperature/prompt_version/judged_at）+ 每题 `reasoning`（P1-3） |
 | `scripts/quant_judge_merge.py` | 把 judge 分数合并回 slice JSON，写 `judge_meta` 到切片顶层 + `record.judge.reasoning`，重算 summary；兼容旧 `judged.json` |
 | `scripts/quant_report.py` | 聚合多 slice JSON → Markdown 报告 + `summary.csv`；第 1 节展示实验与裁判元数据（Provenance）；`--reaggregate` 从 records 重算 summary；`--refresh-golden-truth <jsonl>` 可把历史检索结果按新版真值重新标注后再聚合 |
-| `.claude/workflows/quant_eval.wf.js` | Workflow 编排：3 阶段 13 subagent |
 | `tests/unit/test_quant_metrics.py` | metrics 单测 |
 | `tests/unit/test_llm_judge.py` | LLMJudge + `judge_metadata()` 单测（含裁判模型分支） |
 | `tests/unit/test_quant_judge_merge.py` | merge 单测：judge_meta/reasoning 落盘 + 旧格式后向兼容 |
 | `tests/unit/test_quant_eval_metadata.py` | `_experiment_metadata` / `_git_provenance` 单测 |
 | `tests/evaluation/datasets/golden_dataset.jsonl` | 35 题金标准（已对齐 demo_data 星汉科技及专业制度） |
+| `tests/evaluation/datasets/chunking_dataset.jsonl` | 结构化切片专项证据集 |
 
 ### 为什么直连 engine 而非 HTTP
 
@@ -185,10 +216,7 @@ uv run python scripts/quant_eval.py --all-strategies --concurrency 4 --out "runs
 runs/<timestamp>/
 ├── fast_faq.json          # 切片（records + summary + experiment 元数据 + 可选 judge_meta）
 ├── standard.json
-├── procedural.json
 ├── deep_research.json
-├── low_latency.json
-├── high_accuracy.json
 ├── judged.json            # judge 汇总：judge_meta 头 + 每题 4 维分数 + reasoning
 ├── summary.csv            # (strategy, category, metrics) 宽表
 └── report.md              # 量化报告
@@ -330,13 +358,13 @@ ES 容器常驻 ~1.1 GiB，是 Docker Desktop（总 7.6 GiB，与其它项目容
 
 > BM25 idf 在小语料上的边界：`idf = log((N-n+0.5)/(n+0.5))`，当词出现在一半文档（n=N/2）时 idf 恰为 0，得分归零。故匹配测试用 5 文档语料、命中项保持少数（≤2/5），确保 idf 为正。
 
-### 10.5 端到端验证（2026-07-13）
+### 10.5 历史六档版本端到端验证（2026-07-13，仅作历史基线）
 
 **栈**：`docker compose up postgres redis rabbitmq minio milvus`（无 ES），5 容器全 healthy。`reindex_llamaindex.py` 重灌前先 flush `embedding:*`（36 key，DashScope 切换必修前置，见 [[quant-eval-runbook]] §6），确保 Milvus 全量 DashScope 向量、无向量空间混用。
 
 **内存**：ES 移除后 vibecoding 栈 5 容器合计 ~501 MiB（milvus 174.5 / rabbitmq 162.1 / minio 136.9 / postgres 22.2 / redis 5.7），Docker 总占用远低于 7.6 GiB，全程无 OOM。ES 原常驻 ~1.1 GiB 已释放，OOM 根因解除。
 
-**流水线**：`quant_eval.py`（6 切片 × 20 = 120 题，1252 次 API 调用，全 200 OK，0 error）-> `quant_judge_run.py`（mimo 裁判，4 维 × 120 = 480 次 LLM 调用，全 200 OK）-> `quant_judge_merge.py`（120/120 合并）-> `quant_report.py`。产物在 `runs/20260713-noes/`（6 切片 + `judged.json` + `report.md`）。
+**流水线**：当时的`quant_eval.py`按旧六档实现执行120题，再经Judge与报告聚合。该结果只说明历史环境，不代表当前三档实现；当前改动必须用同一baseline/candidate数据集重新跑，不能把历史数字直接当新切片结论。
 
 #### IR 指标对比（文档级，对比 ES baseline `runs/20260712_hybrid/baseline_report.md`）
 

@@ -35,7 +35,7 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 logger = logging.getLogger("quant_judge_run")
 
-STRATEGIES = ["fast_faq", "standard", "procedural", "deep_research", "low_latency", "high_accuracy"]
+STRATEGIES = ["fast_faq", "standard", "deep_research"]
 
 _JUDGE_KEYS = ["faithfulness", "answer_relevancy", "completeness", "context_precision"]
 

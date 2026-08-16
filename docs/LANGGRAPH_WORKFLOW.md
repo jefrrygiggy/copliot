@@ -58,7 +58,7 @@ END / Safe Fallback
 一次有界查询改写、答案生成、规则验证、忠实度检查、安全兜底。
 Chat、Clarification 与 Action Executor 是意图分流支路。复杂问题的拆解
 由外层 Multi-Agent Supervisor 负责，Research 内不再重复做查询理解和多查询扩展。
-外层能力路由区分 `rag_fast / ops / analyst / multi_agent`：单一操作和统计任务
+外层能力路由区分 `rag_fast / ops / quality / multi_agent`：单一操作和统计任务
 直接预置对应专家计划，复杂请求才交给 Supervisor 拆解。Supervisor 使用
 LangGraph `Send` 并行派发同一 `parallel_group` 中依赖已满足的步骤，专家输出
 通过 reducer 按 `step_index` 合并。
@@ -102,8 +102,7 @@ SafeFallback --> END
 时降级为 `InMemorySaver`。
 
 进入图前，规则路由器按 intent、复杂度、关键词和 latency budget 在
-`fast_faq / standard / procedural / deep_research / low_latency /
-high_accuracy` 六档策略中选择，全程不调用 LLM。六档均执行 Dense + BM25
+`fast_faq / standard / deep_research` 三档策略中选择，全程不调用 LLM。三档均执行 Dense + BM25
 单查询混合检索，差异体现在 top-k、缓存、上下文预算、来源多样性和验证深度。
 
 ---

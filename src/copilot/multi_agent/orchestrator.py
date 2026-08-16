@@ -10,6 +10,7 @@ from langgraph.graph import END, StateGraph
 
 from copilot.multi_agent.experts.analyst import AnalystAgent
 from copilot.multi_agent.experts.ops import OpsAgent
+from copilot.multi_agent.experts.quality import QualityGovernanceAgent
 from copilot.multi_agent.experts.research import ResearchAgent
 from copilot.multi_agent.experts.reviewer import ReviewerAgent
 from copilot.multi_agent.state import MultiAgentState
@@ -18,13 +19,16 @@ from copilot.multi_agent.supervisor import SupervisorNode
 logger = logging.getLogger(__name__)
 
 
-def build_multi_agent_graph(checkpointer: Any = None):
-    graph = StateGraph(MultiAgentState)
+def build_multi_agent_graph(checkpointer: Any = None) -> Any:
+    graph: Any = StateGraph(MultiAgentState)
 
     # 节点
     graph.add_node("supervisor", SupervisorNode())
     graph.add_node("research", ResearchAgent())
     graph.add_node("ops", OpsAgent())
+    graph.add_node("quality", QualityGovernanceAgent())
+    # Keep the legacy node so Redis checkpoints created before the rename can
+    # still resume safely.
     graph.add_node("analyst", AnalystAgent())
     graph.add_node("reviewer", ReviewerAgent())
 
@@ -38,6 +42,7 @@ def build_multi_agent_graph(checkpointer: Any = None):
     graph.add_edge("supervisor", END)
     graph.add_edge("research", "supervisor")
     graph.add_edge("ops", "supervisor")
+    graph.add_edge("quality", "supervisor")
     graph.add_edge("analyst", "supervisor")
     graph.add_edge("reviewer", "supervisor")
 
@@ -49,7 +54,7 @@ _checkpointer: Any = InMemorySaver()
 multi_agent_graph = build_multi_agent_graph(_checkpointer)
 
 
-def get_multi_agent_graph():
+def get_multi_agent_graph() -> Any:
     """Return the active graph, which is swapped to Redis during startup."""
     return multi_agent_graph
 

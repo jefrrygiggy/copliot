@@ -205,6 +205,13 @@ class Settings(BaseSettings):
     # skip the additional document-grading LLM call. Lower scores still go
     # through the judge, so out-of-scope questions fail safely.
     GRADING_FAST_PASS_SCORE: float = 0.3
+    # Post-generation conflict detection: when enabled, answers citing >=2
+    # distinct documents are checked (one extra judge call) for contradictory
+    # values/terms on the same subject. On conflict a warning line is
+    # prepended (the answer is never rewritten) and a knowledge gap is queued
+    # for KNOWLEDGE_MANAGER adjudication. Off by default: pure incremental
+    # feature, one flag to roll out or back instantly.
+    ANSWER_CONFLICT_DETECTION_ENABLED: bool = False
 
     # RAG cache corpus version. Embedded in the RAG cache key
     # (rag:cache:{version}:{tenant}:{acl_fp}:{corpus_version}:{strategy}:{q})

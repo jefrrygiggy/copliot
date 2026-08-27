@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录体系 UML 时序图 · Enterprise Knowledge Copilot</title>
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --card: #ffffff;
+    --ink: #1f2328;
+    --muted: #59636e;
+    --accent: #0969da;
+    --border: #d1d9e0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  header {
+    background: linear-gradient(135deg, #0b3d91, #0969da);
+    color: #fff;
+    padding: 26px 40px;
+  }
+  header h1 { margin: 0 0 6px; font-size: 22px; }
+  header p { margin: 0; opacity: .85; font-size: 13px; }
+  main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 40px; }
+  section {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 24px 24px;
+    margin-bottom: 26px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .06);
+  }
+  h2 {
+    font-size: 17px;
+    margin: 0 0 4px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  h2 .num {
+    background: var(--accent);
+    color: #fff;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    flex: none;
+  }
+  .caption { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+  .mermaid {
+    display: flex;
+    justify-content: center;
+    overflow-x: auto;
+    padding: 8px 0;
+  }
+  .keyfacts {
+    background: #f0f6ff;
+    border: 1px solid #cfe3fc;
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 13px;
+    line-height: 1.9;
+    margin-top: 14px;
+  }
+  .keyfacts b { color: #0757ba; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding: 8px 0 32px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>登录体系 UML 时序图</h1>
+  <p>Enterprise Knowledge Copilot · JWT 双 Token 机制 · 对应代码：src/copilot/application/auth/service.py、src/copilot/interfaces/auth/router.py、src/copilot/interfaces/users/router.py</p>
+</header>
+
+<main>
+
+  <!-- ================= 1. 登录 ================= -->
+  <section>
+    <h2><span class="num">1</span>登录时序图 · token 的唯一诞生地</h2>
+    <p class="caption">POST /auth/login —— 防用户名枚举、双 token 双通道签发、审计落库</p>
+    <div class="mermaid">
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant R as auth路由<br/>interfaces/auth/router.py
+    participant S as AuthService<br/>application/auth/service.py
+    participant DB as MySQL
+    participant K as 浏览器Cookie
+
+    C->>R: POST /auth/login<br/>{username, password}
+    R->>S: login(username, password)
+    S->>DB: get_user_by_username(username)
+    DB-->>S: user{bcrypt哈希, status,<br/>credential_version}
+
+    alt 用户不存在 / 密码错误 / 账号已禁用
+        S-->>R: InvalidCredentialsError
+        Note over S,R: 三种失败返回同一报错<br/>防止用户名枚举探测
+        R-->>C: 401 Invalid username or password
+    else 校验通过
+        S->>DB: get_user_roles(user.id)
+        DB-->>S: 角色列表（现读数据库）
+        S->>S: _create_tokens() 铸造双token
+        Note over S: access: sub + tenant_id + roles<br/>+ exp(now+2h) + type=access<br/>+ jti + credential_version<br/>──<br/>refresh: sub + exp(now+7d)<br/>+ type=refresh + jti<br/>+ credential_version（刻意不带roles）
+        S-->>R: {access_token, refresh_token,<br/>expires_in}
+        R->>K: Set-Cookie: refresh_token<br/>HttpOnly + Secure + SameSite=Lax<br/>+ path=/api/v1/auth
+        R->>DB: 审计日志 "login"<br/>+ uow.commit()
+        R-->>C: 200 {access_token,<br/>expires_in: 7200,<br/>refresh_token: null}
+        Note over C,R: refresh token 永不进响应体<br/>回显一次 HttpOnly 保护即失效
+    end
+    </div>
+    <div class="keyfacts">
+      <b>关键约束：</b>注册/管理员建号都不发 token，登录是唯一签发地 ｜
+      无此用户 / 密码错 / 已禁用三种失败同一报错（防枚举） ｜
+      Cookie 四属性各挡一种攻击：HttpOnly→XSS、Secure→中间人、SameSite=Lax→CSRF、path→传输面
+    </div>
+  </section>
+
+  <!-- ================= 2. 刷新轮换 ================= -->
+  <section>
+    <h2><span class="num">2</span>刷新轮换时序图 · 先烧旧、再铸新</h2>
+    <p class="caption">POST /auth/refresh —— 只认 HttpOnly Cookie、六道闸门、单次使用、滑动窗口</p>
+    <div class="mermaid">
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant R as auth路由
+    participant S as AuthService
+    participant RD as Redis黑名单
+    participant DB as MySQL
+
+    C->>R: POST /auth/refresh<br/>（Cookie自动携带旧refresh，不收body）
+    R->>S: refresh(refresh_token)
+    S->>S: 验签 + 验期<br/>type == "refresh"
+    S->>RD: jti 已在黑名单？（重放检测）
+
+    alt jti 已撤销 = 链条被截获/重放
+        RD-->>S: 已撤销
+        Note over S: 记WARNING告警（user_id + jti）
+        S-->>R: InvalidTokenError
+        R-->>C: 401
+    else 未撤销，进入轮换
+        RD-->>S: 未撤销
+        S->>RD: 撤销旧jti（TTL=剩余寿命）
+        Note over S,RD: Redis写失败 → 整个刷新拒绝<br/>（fail-closed，绝不允许双活refresh）
+        S->>DB: get_user_by_id<br/>（用户存在且启用？）
+        DB-->>S: user
+        S->>S: credential_version 匹配？
+        S->>DB: get_user_roles（现读最新角色）
+        DB-->>S: roles
+        S->>S: _create_tokens() 铸全新一对<br/>新refresh: exp = now + 7d<br/>（滑动窗口语义）
+        S-->>R: {access_token, refresh_token}
+        R->>C: Set-Cookie 新refresh（覆盖旧的）<br/>200 {access_token}
+        Note over C: 旧 access 不吊销<br/>自然活到自己的 exp（≤2h）
+    end
+    </div>
+    <div class="keyfacts">
+      <b>关键约束：</b>撤销旧 jti 发生在用户状态检查之前（刷新失败 token 也已被消耗） ｜
+      每个refresh严格单次使用，任意时刻最多一个活的refresh ｜
+      新refresh从当前时刻起算7天 = "7天不活跃超时"而非"登录后最多7天"
+    </div>
+  </section>
+
+  <!-- ================= 3. 每请求鉴权 ================= -->
+  <section>
+    <h2><span class="num">3</span>每个业务请求的鉴权时序图 · 六道关卡 + 授权</h2>
+    <p class="caption">所有受保护 API（公开仅 login / register(默认关) / refresh / logout / health）</p>
+    <div class="mermaid">
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant D as get_current_user<br/>认证依赖
+    participant RD as Redis
+    participant DB as MySQL
+    participant P as require_permission<br/>授权依赖
+
+    C->>D: GET /api/v1/documents<br/>Authorization: Bearer access_token
+    D->>D: ① 验签 + 验期<br/>② type == "access"
+    D->>RD: ③ jti 在黑名单？
+    Note over D,RD: Redis故障 → 视为已撤销<br/>（fail-closed，绝不让已登出token复活）
+    RD-->>D: 未撤销
+    D->>DB: ④ 用户存在且 status==1？
+    DB-->>D: user
+    D->>DB: ⑤ credential_version 匹配？
+    DB-->>D: 当前version
+
+    Note over D: 任一关卡失败 → 401
+    D->>P: SecurityContext（frozen快照）
+
+    Note over P: roles / permissions 现查数据库<br/>JWT里的roles声明从不用于授权<br/>（角色变更对存量token即时生效）
+    P->>P: 权限码检查<br/>admin短路放行（隐式全权）
+
+    alt 无权限
+        P-->>C: 403 Permission denied
+    else 通过
+        P-->>C: 进入业务服务<br/>+ ACL数据过滤（可访问文档集）
+    end
+    </div>
+    <div class="keyfacts">
+      <b>关键约束：</b>鉴权靠路由级 FastAPI 依赖而非全局中间件（中间件只有日志/异常/CORS） ｜
+      SecurityContext 为 frozen 不可变，请求中途无法篡改身份 ｜
+      admin 的 accessible_document_ids 为空 + is_admin=true，跳过 ACL 计算
+    </div>
+  </section>
+
+</main>
+
+<footer>Enterprise Knowledge Copilot · 登录体系时序图 · 渲染：Mermaid（需联网加载 CDN）</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'neutral',
+    sequence: {
+      useMaxWidth: true,
+      actorFontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
+      noteFontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
+      messageFontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
+      noteFontSize: 13,
+      messageFontSize: 13,
+      actorFontSize: 13
+    }
+  });
+</script>
+</body>
+</html>

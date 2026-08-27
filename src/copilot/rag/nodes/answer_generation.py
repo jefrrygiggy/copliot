@@ -7,12 +7,20 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from copilot.config import settings
 from copilot.infrastructure.langchain.llm import extract_text, get_chat_llm
 from copilot.rag.acl import filter_by_acl
 from copilot.rag.context_builder import pack_context
 from copilot.rag.security import detect_injection, mask_sensitive
 
 logger = logging.getLogger(__name__)
+
+
+def _gap_session_factory() -> Any:
+    """Session factory for knowledge-gap persistence (lazy, infra-only path)."""
+    from copilot.infrastructure.database.connection import async_session_factory
+
+    return async_session_factory
 
 ANSWER_PROMPT = """你是一个企业知识助手。严格基于检索到的文档内容回答用户问题。
 
@@ -44,6 +52,9 @@ PARTIAL_COVERAGE_DIRECTIVE = """
 class AnswerGenerationNode:
     def __init__(self) -> None:
         self.llm = get_chat_llm(temperature=0.2, streaming=True)
+        # Judge LLM for post-generation conflict detection; created lazily so
+        # the default path (detection disabled) costs nothing.
+        self._judge: Any | None = None
 
     def _final_acl_filter(self, docs: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
         """Final Context Guard: authorize every cited source before the LLM.
@@ -163,4 +174,83 @@ class AnswerGenerationNode:
         # Security: mask sensitive information in the answer
         answer = mask_sensitive(answer)
 
+        # Post-generation conflict detection (fact-level governance net).
+        # Only runs when the answer cites >=2 distinct documents; fail-open
+        # (a detector failure never blocks the answer) and never rewrites the
+        # answer - a warning line is prepended and a knowledge gap is queued
+        # for KNOWLEDGE_MANAGER adjudication. Gated off entirely by config.
+        if getattr(settings, "ANSWER_CONFLICT_DETECTION_ENABLED", False):
+            from copilot.rag.conflict_detection import (
+                build_conflict_warning,
+                detect_answer_conflict,
+            )
+
+            verdict = await detect_answer_conflict(
+                answer,
+                metadata.get("citations", []),
+                judge=self._conflict_judge(),
+            )
+            if verdict.has_conflict:
+                answer = build_conflict_warning(verdict) + answer
+                metadata["conflict"] = {
+                    "subject": verdict.subject,
+                    "reason": verdict.reason,
+                    "sources": verdict.sources,
+                }
+                self._queue_conflict_gap(question, verdict, answer, metadata)
+
         return {**state, "answer": answer, "metadata": metadata}
+
+    def _conflict_judge(self) -> Any:
+        """Judge LLM for conflict detection (temperature 0, non-streaming)."""
+        from copilot.rag.conflict_detection import ConflictJudgePort  # noqa: F401
+
+        if self._judge is None:
+            self._judge = get_chat_llm(temperature=0)
+        return self._judge
+
+    def _queue_conflict_gap(
+        self,
+        question: str,
+        verdict: Any,
+        answer: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        """Persist a conflict gap off the hot path; failures only log.
+
+        Uses a fire-and-forget task on the running loop so a slow DB write
+        never extends chat latency; the record call itself is already
+        best-effort inside conflict_detection.record_conflict_gap.
+        """
+        import asyncio
+
+        async def _record() -> None:
+            from copilot.rag.conflict_detection import record_conflict_gap
+
+            user_id = str(metadata.get("user_id") or "") or None
+            tenant_id = str(metadata.get("tenant_id") or "default")
+            await record_conflict_gap(
+                session_factory=_gap_session_factory(),
+                question=question,
+                verdict=verdict,
+                answer=answer,
+                tenant_id=tenant_id,
+                user_id=user_id,
+            )
+
+        def _log_failure(task: "asyncio.Task[None]") -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("conflict gap task failed: %s", exc)
+
+        try:
+            task = asyncio.create_task(_record())
+            task.add_done_callback(_log_failure)
+        except RuntimeError:
+            # No running loop (sync caller in tests): record inline, still
+            # best-effort.
+            import asyncio as _asyncio
+
+            _asyncio.get_event_loop().run_until_complete(_record())

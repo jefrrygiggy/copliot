@@ -229,6 +229,27 @@ async def _check_reranker() -> dict[str, Any]:
         return _probe_failure("reranker", e)
 
 
+async def _check_elasticsearch() -> dict[str, Any]:
+    """Probe the Elasticsearch cluster health (lexical retrieval leg)."""
+    try:
+        from copilot.config import settings
+        from copilot.infrastructure.elasticsearch.client import get_elasticsearch_client
+
+        start = time.monotonic()
+        client = get_elasticsearch_client()
+        health = await client.cluster.health()
+        status = str((health or {}).get("status", ""))
+        if status not in {"green", "yellow"}:
+            return {"status": "degraded", "cluster_status": status}
+        return {
+            "status": "ok",
+            "cluster_status": status,
+            "index": settings.ELASTICSEARCH_INDEX,
+        }
+    except Exception as e:
+        return _probe_failure("elasticsearch", e)
+
+
 async def _health_payload() -> dict[str, Any]:
     """Return a bounded component-level readiness snapshot."""
     probe_timeout_seconds = 3.0
@@ -237,14 +258,16 @@ async def _health_payload() -> dict[str, Any]:
             asyncio.wait_for(probe, timeout=probe_timeout_seconds)
             for probe in (
                 _check_mysql(), _check_redis(), _check_milvus(), _check_rabbitmq(),
-                _check_minio(), _check_llm(), _check_embedding(), _check_reranker(),
+                _check_minio(), _check_elasticsearch(), _check_llm(), _check_embedding(),
+                _check_reranker(),
             )
         ),
         return_exceptions=True,
     )
 
     names = [
-        "mysql", "redis", "milvus", "rabbitmq", "minio", "llm", "embedding", "reranker"
+        "mysql", "redis", "milvus", "rabbitmq", "minio", "elasticsearch", "llm",
+        "embedding", "reranker",
     ]
     from copilot.config import settings
 

@@ -268,7 +268,12 @@ class DocumentParseConsumer:
                     event_type="document.embed",
                     correlation_id=correlation_id,
                     payload={
-                        "chunk_ids": [str(c.id) for c in chunks if c.chunk_type == "child"],
+                        # Parent chunk ids ride along so downstream stages see
+                        # the full build; the embed stage skips them (their
+                        # vectors are the normalized mean of their children's,
+                        # computed at index time) and the index stage indexes
+                        # them into the parent collection + ES.
+                        "chunk_ids": [str(c.id) for c in chunks],
                         "chunk_strategy": settings.CHUNKING_STRATEGY,
                     },
                 )

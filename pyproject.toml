@@ -26,8 +26,8 @@ dependencies = [
     "minio>=7.0.0",
     # Milvus
     "pymilvus>=2.4.0",
-    # BM25 (in-process, replaces Elasticsearch) - jieba for Chinese tokenization
-    "rank-bm25>=0.2.2",
+    # Lexical retrieval leg (Elasticsearch, BM25-scored inverted index);
+    # jieba remains the shared tokenizer for evaluation metrics.
     "jieba>=0.42.1",
     # LangChain
     "langchain>=0.3.0",
@@ -57,6 +57,7 @@ dependencies = [
     "llama-index-llms-openai>=0.7.9",
     "langgraph-checkpoint-redis>=0.5.0",
     "python-dotenv>=1.2.2",
+    "elasticsearch[async]>=8,<9",
 ]
 
 [dependency-groups]

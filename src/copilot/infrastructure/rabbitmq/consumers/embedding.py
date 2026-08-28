@@ -217,15 +217,24 @@ class EmbeddingConsumer:
     async def _embed_chunks(self, chunks: list[Any]) -> dict[str, list[float]]:
         """Load cached embeddings, computing + caching any that are missing.
 
+        Parent chunks are skipped: BGE's 512-token window cannot embed a
+        ~1000-token parent without truncation, and their vectors are derived
+        at index time as the normalized mean of their children's embeddings.
+
         Cache (Redis) and embedder are best-effort: a cache miss recomputes via
         the BGE embedder; a cache failure degrades to computing all. Mirrors
         the legacy behavior but is injectable for tests.
         """
+        embeddable = [
+            chunk
+            for chunk in chunks
+            if getattr(chunk, "chunk_type", "child") == "child"
+        ]
         cached_embeddings: dict[str, list[float]] = {}
         missing: list[Any] = []
         cache = self._get_cache()
         if cache is not None:
-            for chunk in chunks:
+            for chunk in embeddable:
                 try:
                     cached = await cache.get_embedding(chunk.chunk_hash)
                 except Exception:  # noqa: BLE001 - cache best-effort
@@ -236,7 +245,7 @@ class EmbeddingConsumer:
                 else:
                     cached_embeddings[str(chunk.id)] = cached
         else:
-            missing = list(chunks)
+            missing = list(embeddable)
 
         if missing:
             embedder = self._get_embedder()

@@ -74,6 +74,24 @@ services:
       timeout: 10s
       retries: 10
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -q '\"status\":\"\\(green\\|yellow\\)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+
   app:
     build: .
     ports:
@@ -87,6 +105,7 @@ services:
       MINIO_ENDPOINT: minio:9000
       MILVUS_HOST: milvus
       MILVUS_PORT: 19530
+      ELASTICSEARCH_URL: http://elasticsearch:9200
     depends_on:
       mysql:
         condition: service_healthy
@@ -97,6 +116,8 @@ services:
       minio:
         condition: service_healthy
       milvus:
+        condition: service_healthy
+      elasticsearch:
         condition: service_healthy
     restart: unless-stopped
 
@@ -115,6 +136,7 @@ services:
       MINIO_ENDPOINT: minio:9000
       MILVUS_HOST: milvus
       MILVUS_PORT: 19530
+      ELASTICSEARCH_URL: http://elasticsearch:9200
     depends_on:
       mysql:
         condition: service_healthy
@@ -125,6 +147,8 @@ services:
       minio:
         condition: service_healthy
       milvus:
+        condition: service_healthy
+      elasticsearch:
         condition: service_healthy
     restart: unless-stopped
 
@@ -150,3 +174,4 @@ volumes:
   mysql_data:
   minio_data:
   milvus_data:
+  es_data:

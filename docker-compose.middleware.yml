@@ -4,9 +4,10 @@
 # Note: ports shifted to avoid conflicts with other local containers.
 #   MySQL     -> 23306    Redis   -> 26379    RabbitMQ -> 25672/25673
 #   MinIO     -> 29000/29001        Milvus  -> 29530/29091    etcd -> 22379
-# Elasticsearch was removed (2026-07-13): the BM25 leg of hybrid retrieval
-# is now in-process (rank_bm25 + jieba, DB-sourced corpus), so no ES/Kibana
-# containers are needed. copilot-es-data is left on disk for rollback.
+#   Elasticsearch -> 29200/29201
+# Elasticsearch restored (2026-08-28): the lexical retrieval leg is served by
+# ES 8.x (BM25 scoring + inverted index) replacing the in-process rank_bm25
+# fit. Security is disabled for local dev; see copilot-es-data volume.
 # Usage:
 #   docker compose -f docker-compose.middleware.yml up -d
 # ============================================================================
@@ -192,6 +193,28 @@ services:
     networks:
       - copilot-net
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: copilot-elasticsearch
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "29200:9200"
+      - "29201:9300"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -q '\"status\":\"\\(green\\|yellow\\)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks:
+      - copilot-net
+
 networks:
   copilot-net:
     name: copilot-net
@@ -212,3 +235,5 @@ volumes:
     name: copilot-etcd-data
   milvus_data:
     name: copilot-milvus-data
+  es_data:
+    name: copilot-es-data

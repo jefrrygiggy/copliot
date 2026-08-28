@@ -1,6 +1,6 @@
 """Unit tests for HybridLlamaRetriever.aretrieve (CONTRACT B).
 
-Mocks the two store seams (``_milvus_aretrieve`` / ``_bm25_aretrieve``) and
+Mocks the two store seams (``_milvus_aretrieve`` / ``_lexical_aretrieve``) and
 ``aembed_query`` so no real Milvus / DB-BM25 / BGE is contacted.
 
 Covers:
@@ -78,7 +78,7 @@ def patched_retriever():
     with (
         patch.object(rmod, "aembed_query", new=aembed),
         patch.object(rmod, "_milvus_aretrieve", new=milvus),
-        patch.object(rmod, "_bm25_aretrieve", new=bm25),
+        patch.object(rmod, "_lexical_aretrieve", new=bm25),
         patch.object(
             rmod,
             "_load_active_document_versions",
@@ -126,6 +126,8 @@ class TestAretrieveOutputShape:
             "page_end",
             "token_count",
             "parser",
+            "chunk_hash",
+            "duplicate_doc_ids",
         }
         assert set(out[0].keys()) == expected_keys
 
@@ -153,6 +155,55 @@ class TestAretrieveOutputShape:
 
         assert out[0]["department_ids"] == []
         assert out[0]["role_ids"] == []
+
+
+class TestEvaluationRetrievalModes:
+    async def test_bm25_only_skips_embedding_and_milvus(self, patched_retriever) -> None:
+        aembed, milvus, bm25 = patched_retriever
+        bm25.return_value = [_make_nws("e1", "doc1", score=9.0)]
+
+        out = await HybridLlamaRetriever().aretrieve(
+            "query",
+            retrieval_mode="bm25",
+        )
+
+        assert [row["id"] for row in out] == ["e1"]
+        assert out[0]["score"] == 9.0
+        aembed.assert_not_awaited()
+        milvus.assert_not_awaited()
+        # The lexical seam is awaited twice (child query + parent query) and
+        # the merged results are deduped by chunk id.
+        assert bm25.await_count == 2
+
+    async def test_dense_only_skips_bm25_and_rrf(self, patched_retriever) -> None:
+        aembed, milvus, bm25 = patched_retriever
+        milvus.return_value = [
+            _make_nws("low", "doc1", score=0.2),
+            _make_nws("high", "doc2", score=0.9),
+        ]
+
+        out = await HybridLlamaRetriever().aretrieve(
+            "query",
+            retrieval_mode="dense",
+        )
+
+        assert [row["id"] for row in out] == ["high", "low"]
+        aembed.assert_awaited_once()
+        milvus.assert_awaited_once()
+        bm25.assert_not_awaited()
+
+    async def test_invalid_mode_is_rejected_before_io(self, patched_retriever) -> None:
+        aembed, milvus, bm25 = patched_retriever
+
+        with pytest.raises(ValueError, match="unsupported retrieval mode"):
+            await HybridLlamaRetriever().aretrieve(  # type: ignore[arg-type]
+                "query",
+                retrieval_mode="vectorish",
+            )
+
+        aembed.assert_not_awaited()
+        milvus.assert_not_awaited()
+        bm25.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +236,8 @@ class TestACLPreFilter:
         assert len(out) == 2  # m1 + e1 (different docs, no dedup)
         aembed.assert_awaited_once()
         milvus.assert_awaited_once()
-        bm25.assert_awaited_once()
+        # lexical seam: child query + parent query
+        assert bm25.await_count == 2
         # accessible_document_ids=None -> each helper receives None (no filter built)
         milvus_args, _ = milvus.await_args
         assert milvus_args[3] is None  # 4th positional arg
@@ -322,9 +374,9 @@ class TestDegradation:
 
         assert len(out) == 1
         assert out[0]["id"] == "m1"
-        # BM25-leg failure is labeled "bm25" (was "elasticsearch" before the
-        # in-process BM25 swap).
-        deg.labels.assert_called_with(component="bm25")
+        # Lexical-leg (ES) failure is labeled "elasticsearch" — the label
+        # follows the backend, not the scoring algorithm.
+        deg.labels.assert_called_with(component="elasticsearch")
         deg.labels.return_value.inc.assert_called()
 
     async def test_both_fail_returns_empty_list(self, patched_retriever) -> None:

@@ -59,6 +59,27 @@ class Settings(BaseSettings):
     # cannot read/write; ingestion now writes to this v2 collection so old data
     # is left intact and migratable. ``MIGRATE_MILVUS_V2`` gates reindexing.
     LLAMAINDEX_MILVUS_COLLECTION: str = "document_chunks_v2"
+    # Parent (section-level) chunks live in their own collection so the dense
+    # leg can run a separate parent query without touching the serving child
+    # schema. Parent vectors are the normalized mean of their children's
+    # embeddings (BGE's 512-token window cannot embed a 1000-token parent).
+    LLAMAINDEX_MILVUS_PARENT_COLLECTION: str = "document_chunks_parents_v2"
+    # How many parent (section-level) chunks the dense leg may recall per query.
+    RETRIEVAL_PARENT_TOP_K: int = 4
+
+    # Elasticsearch: the lexical (BM25-scored inverted index) leg of hybrid
+    # retrieval. Restored 2026-08-28 replacing the in-process rank_bm25 fit —
+    # an ES index stores every chunk once with query-time ACL/version filters,
+    # instead of fitting one BM25Okapi per ACL scope over the whole corpus.
+    ELASTICSEARCH_URL: str = "http://localhost:9200"
+    ELASTICSEARCH_INDEX: str = "copilot_chunks"
+    # Analyzer for chunk_text. "cjk" is bundled with ES (bigram CJK) and needs
+    # no plugin; "ik_max_word"/"ik_smart" require the analysis-ik plugin (better
+    # Chinese recall) via a custom image.
+    ELASTICSEARCH_ANALYZER: str = "cjk"
+    # How many parent (section-level) chunks the lexical leg may recall per
+    # query on top of the child window.
+    ELASTICSEARCH_PARENT_TOP_K: int = 4
 
     # Structure-first, tokenizer-aware chunking. Headings/paragraphs/lists/
     # tables are preserved as elements; only an oversized atomic element is
@@ -134,7 +155,7 @@ class Settings(BaseSettings):
     # Comma-separated readiness components that must report ``ok`` before the
     # pod receives traffic. Model probes validate configuration/client wiring
     # without running paid inference; MinIO is actively probed.
-    READINESS_REQUIRED_COMPONENTS: str = "mysql,redis,milvus,rabbitmq,minio,llm,embedding,reranker"
+    READINESS_REQUIRED_COMPONENTS: str = "mysql,redis,milvus,rabbitmq,minio,elasticsearch,llm,embedding,reranker"
 
     # Embedding/rerank provider selection. ``dashscope`` is the default and
     # serves both via Alibaba DashScope (OpenAI-compatible embeddings + native

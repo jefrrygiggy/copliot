@@ -195,15 +195,33 @@ class FakeIngestor:
     def __init__(self) -> None:
         self.deleted: list[str] = []
         self.ingested: list[Any] = []
+        self.parent_deleted: list[tuple[str, int]] = []
+        self.parents_ingested: list[Any] = []
 
     async def delete_document_from_stores(self, document_id: str) -> None:
         self.deleted.append(document_id)
 
+    async def delete_parent_document_version(
+        self, document_id: str, document_version: int
+    ) -> None:
+        self.parent_deleted.append((document_id, document_version))
+
     def build_text_nodes(self, chunks: list[Any], document: Any, embeddings: dict[str, list[float]]) -> list[Any]:
         return [(str(c.id), embeddings.get(str(c.id))) for c in chunks]
 
+    def build_parent_text_nodes(
+        self,
+        parent_chunks: list[Any],
+        document: Any,
+        parent_embeddings: dict[str, list[float]],
+    ) -> list[Any]:
+        return [(str(c.id), parent_embeddings.get(str(c.id))) for c in parent_chunks]
+
     async def ingest_nodes(self, nodes: list[Any]) -> None:
         self.ingested.extend(nodes)
+
+    async def ingest_parent_nodes(self, nodes: list[Any]) -> None:
+        self.parents_ingested.extend(nodes)
 
 
 class VersionedIngestor(FakeIngestor):
@@ -212,6 +230,22 @@ class VersionedIngestor(FakeIngestor):
         self.deleted_versions: list[tuple[str, int]] = []
 
     async def delete_document_version_from_stores(
+        self, document_id: str, document_version: int
+    ) -> None:
+        self.deleted_versions.append((document_id, document_version))
+
+
+class FakeEsPipeline:
+    """Lexical-leg (ES) double: records writes/deletes, never touches network."""
+
+    def __init__(self) -> None:
+        self.indexed: list[Any] = []
+        self.deleted_versions: list[tuple[str, int]] = []
+
+    async def es_index_nodes(self, nodes: list[Any]) -> None:
+        self.indexed.extend(nodes)
+
+    async def es_delete_document_version(
         self, document_id: str, document_version: int
     ) -> None:
         self.deleted_versions.append((document_id, document_version))
@@ -392,6 +426,7 @@ def _make_index_consumer(
         embedder=embedder,
         cache=cache,
         ingestor=ingestor,
+        es_pipeline=FakeEsPipeline(),
         failure_marker=failure_marker,
     )
 
@@ -455,7 +490,8 @@ async def test_parse_inserts_chunks_and_appends_embed_outbox_event() -> None:
     assert payload["event_type"] == "document.embed"
     assert payload["document_version"] == 1
     assert "chunk_ids" in payload["payload"]
-    assert payload["payload"]["chunk_ids"] == [str(c.id) for c in repo.chunks if c.chunk_type == "child"]
+    # Parents ride along so the index stage can index them (embed skips them).
+    assert payload["payload"]["chunk_ids"] == [str(c.id) for c in repo.chunks]
     assert any(c.chunk_type == "parent" for c in repo.chunks)
 
 

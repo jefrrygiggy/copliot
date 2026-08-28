@@ -33,12 +33,14 @@ async def run_experiment(
                 user_id=user_id, document_ids=accessible_doc_ids,
             )
 
-    # BM25 leg: in-process, DB-sourced corpus (ACL pre-filter via SQL IN).
-    # Replaces the former Elasticsearch leg.
+    # Lexical leg: Elasticsearch (BM25-scored inverted index, query-time
+    # ACL filtering). Replaced the in-process rank_bm25 fit (2026-08-28).
     try:
-        from copilot.infrastructure.llamaindex.bm25 import bm25_aretrieve
+        from copilot.infrastructure.elasticsearch.retrieval import (
+            es_lexical_aretrieve,
+        )
 
-        bm25_nodes = await bm25_aretrieve(question, top_k, accessible_doc_ids)
+        lexical_nodes = await es_lexical_aretrieve(question, top_k, accessible_doc_ids)
         text_results = [
             {
                 "id": n.node.id_,
@@ -47,7 +49,7 @@ async def run_experiment(
                 "source": n.node.ref_doc_id or "",
                 "document_id": n.node.ref_doc_id or "",
             }
-            for n in bm25_nodes
+            for n in lexical_nodes
         ]
     except Exception:
         pass

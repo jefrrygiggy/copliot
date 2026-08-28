@@ -1,9 +1,9 @@
 """LlamaIndex-native Milvus vector store for the document-access layer.
 
-This owns the *dense* leg of hybrid retrieval (the BM25 leg is in-process,
-see :mod:`copilot.infrastructure.llamaindex.bm25`). It writes into a dedicated
-``_v2`` collection whose schema is owned by LlamaIndex, so the legacy
-``document_chunks`` data is left intact and migratable.
+This owns the *dense* leg of hybrid retrieval (the lexical leg is served by
+Elasticsearch, see :mod:`copilot.infrastructure.elasticsearch`). It writes
+into a dedicated ``_v2`` collection whose schema is owned by LlamaIndex, so
+the legacy ``document_chunks`` data is left intact and migratable.
 
 ACL metadata (``document_id``, ``department_ids``, ``role_ids``) is stored as
 first-class scalar fields so retrieval can push an ``IN`` filter down to the
@@ -92,3 +92,43 @@ def get_milvus_vector_store() -> Any:
         settings.EMBEDDING_DIMENSION,
     )
     return _milvus_store
+
+
+_parent_milvus_store: Any = None
+
+
+def get_milvus_parent_vector_store() -> Any:
+    """Return the singleton Milvus store for parent (section-level) chunks.
+
+    Parents live in a dedicated collection with the same schema so the dense
+    leg can run a separate parent query (``chunk_type`` filtering inside the
+    serving child collection would require a schema migration). Parent vectors
+    are the normalized mean of their children's embeddings — BGE's 512-token
+    window cannot embed a 1000-token parent directly.
+    """
+    global _parent_milvus_store
+    if _parent_milvus_store is not None:
+        return _parent_milvus_store
+
+    from llama_index.vector_stores.milvus import MilvusVectorStore
+
+    names, types = _milvus_scalar_fields()
+    _parent_milvus_store = MilvusVectorStore(
+        uri=f"http://{settings.MILVUS_HOST}:{settings.MILVUS_PORT}",
+        collection_name=settings.LLAMAINDEX_MILVUS_PARENT_COLLECTION,
+        dim=settings.EMBEDDING_DIMENSION,
+        similarity_metric="COSINE",
+        doc_id_field="document_id",
+        text_key="text",
+        scalar_field_names=names,
+        scalar_field_types=types,
+        overwrite=False,
+        use_async_client=True,
+        consistency_level="Bounded",
+    )
+    logger.info(
+        "MilvusVectorStore ready (parent collection=%s, dim=%d, cosine)",
+        settings.LLAMAINDEX_MILVUS_PARENT_COLLECTION,
+        settings.EMBEDDING_DIMENSION,
+    )
+    return _parent_milvus_store

@@ -750,62 +750,6 @@ class DocumentRepository:
         )
         return list(result.scalars().all())
 
-    async def list_documents_with_chunks_for_bm25(self, document_ids: list[str] | None) -> list[DocumentModel]:
-        """Load documents (with chunks + ACL) for the in-process BM25 corpus.
-
-        This is the BM25 leg of hybrid retrieval: the chunk *text* lives in
-        MySQL (the write source of truth, written before Milvus indexing),
-        so BM25 scores over the DB corpus instead of a separate ES index.
-
-        ACL pre-filter: ``document_ids`` is the accessible set, pushed down as a
-        SQL ``IN`` (same semantics as the Milvus ``IN`` filter on the dense leg
-        and the former ES ``terms`` filter) - NOT a post-fetch filter. ``None``
-        means admin / no filter (all documents). Each ``DocumentModel`` has
-        ``.chunks`` and ``.acl_entries`` eagerly loaded (``selectinload``) so the
-        caller can build ``TextNode``\\ s without N+1 queries.
-
-        Note: this is a small-corpus design (see docs/QUANT_EVAL.md). For a
-        large corpus the per-request BM25 fit would need caching or a dedicated
-        backend - that is a future scale concern, not introduced here.
-        """
-        stmt = (
-            select(DocumentModel)
-            .where(DocumentModel.status != DocumentStatus.DELETED.value)
-            .options(
-                selectinload(DocumentModel.chunks),
-                selectinload(DocumentModel.acl_entries),
-            )
-        )
-        if document_ids is not None:
-            # IN([]) is always-false -> returns [] (the [] accessible set means
-            # the user sees nothing; aretrieve also short-circuits this earlier).
-            stmt = stmt.where(DocumentModel.id.in_(document_ids))
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
-
-    async def get_corpus_fingerprint(self) -> tuple[int, str]:
-        """Lightweight ``(chunk_count, max_document_updated_at)`` change-detector.
-
-        Used by the in-process BM25 cache to decide whether the cached
-        ``BM25Okapi`` (fit on the ACL-filtered tokenized corpus) is still valid.
-        Any ingest / status transition / metadata update on the corpus changes
-        this pair, so a stable pair means the cached model can be reused and a
-        changed pair forces a reload + refit.
-
-        ``document_chunks`` carries no ``updated_at`` (it is not a
-        ``TimestampMixin`` table), so chunk count is paired with
-        ``max(documents.updated_at)`` - the document row's timestamp advances on
-        every status / version transition that accompanies chunk writes, and a
-        new chunk set always coincides with a document status change
-        (UPLOADING -> PARSED -> INDEXED). Full-table aggregation avoids scaling
-        with the accessible id IN-list size.
-        """
-        from sqlalchemy import func
-
-        count_row = (await self.session.execute(select(func.count(DocumentChunkModel.id)))).one()
-        max_row = (await self.session.execute(select(func.max(DocumentModel.updated_at)))).one()
-        return int(count_row[0] or 0), (max_row[0].isoformat() if max_row[0] is not None else "")
-
     async def delete_chunks(self, doc_id: str, document_version: int | None = None) -> None:
         """Delete one build's chunks; legacy calls target pending then active."""
         if document_version is None:

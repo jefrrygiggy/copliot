@@ -244,15 +244,34 @@ class RetrievalNode:
 async def _expand_parent_context(
     documents: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    # Dual-path recall may surface a parent directly (dense parent collection /
+    # ES chunk_type=parent query). The parent supersedes its children: children
+    # whose parent is already present are dropped instead of being expanded
+    # into a duplicate of that parent.
+    direct_parent_ids = {
+        str(doc.get("id"))
+        for doc in documents
+        if doc.get("chunk_type") == "parent" and doc.get("id")
+    }
+
     parent_ids = list(
         dict.fromkeys(
             str(doc.get("parent_chunk_id"))
             for doc in documents
             if doc.get("parent_chunk_id")
+            and str(doc.get("parent_chunk_id")) not in direct_parent_ids
         )
     )
     if not parent_ids:
-        return documents
+        # No children need DB expansion; keep direct parents (already
+        # section-level context) and drop children superseded by their
+        # directly-retrieved parent.
+        return [
+            doc
+            for doc in documents
+            if doc.get("chunk_type") == "parent"
+            or str(doc.get("parent_chunk_id") or "") not in direct_parent_ids
+        ]
     try:
         from copilot.infrastructure.database.connection import async_session_factory
         from copilot.infrastructure.repositories.document import DocumentRepository
@@ -267,30 +286,40 @@ async def _expand_parent_context(
     expanded: list[dict[str, Any]] = []
     seen_contexts: set[str] = set()
     for doc in documents:
-        parent_id = str(doc.get("parent_chunk_id") or "")
-        parent = by_id.get(parent_id)
-        child_version = doc.get("document_version")
-        parent_version = (
-            getattr(parent, "document_version", child_version)
-            if parent is not None
-            else None
-        )
-        if (
-            parent is None
-            or str(parent.document_id) != str(doc.get("document_id"))
-            or parent_version != child_version
-        ):
-            context_key = str(doc.get("id", ""))
+        doc_id = str(doc.get("id", ""))
+        if doc_id and doc_id in direct_parent_ids:
+            # Directly retrieved parent: already section-level context.
+            context_key = doc_id
             candidate = doc
         else:
-            context_key = parent_id
-            candidate = {
-                **doc,
-                "matched_chunk_id": doc.get("id", ""),
-                "matched_chunk_content": doc.get("content", ""),
-                "content": parent.chunk_text,
-                "context_expanded": True,
-            }
+            parent_id = str(doc.get("parent_chunk_id") or "")
+            if parent_id in direct_parent_ids:
+                # Parent is already in the fused list; drop the child rather
+                # than duplicate the same section text twice.
+                continue
+            parent = by_id.get(parent_id)
+            child_version = doc.get("document_version")
+            parent_version = (
+                getattr(parent, "document_version", child_version)
+                if parent is not None
+                else None
+            )
+            if (
+                parent is None
+                or str(parent.document_id) != str(doc.get("document_id"))
+                or parent_version != child_version
+            ):
+                context_key = doc_id
+                candidate = doc
+            else:
+                context_key = parent_id
+                candidate = {
+                    **doc,
+                    "matched_chunk_id": doc.get("id", ""),
+                    "matched_chunk_content": doc.get("content", ""),
+                    "content": parent.chunk_text,
+                    "context_expanded": True,
+                }
         if context_key and context_key in seen_contexts:
             continue
         if context_key:

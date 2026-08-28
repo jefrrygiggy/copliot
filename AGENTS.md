@@ -25,7 +25,7 @@ Build an enterprise-grade knowledge governance platform based on:
 * **Cache**: Redis (session, RAG, embedding cache)
 * **Message Queue**: RabbitMQ (aio-pika)
 * **Object Storage**: MinIO
-* **Lexical Retrieval (BM25)**: in-process `rank_bm25` + `jieba` (replaces Elasticsearch; corpus sourced from MySQL `document_chunks`)
+* **Lexical Retrieval (BM25)**: Elasticsearch 8.x (BM25-scored inverted index, query-time ACL/version filters; restored 2026-08-28 replacing the in-process `rank_bm25` fit; `jieba` remains the shared tokenizer for evaluation metrics)
 * **Vector Search**: Milvus 2.4+
 * **LLM**: OpenAI GPT-4o
 * **Embedding**: BAAI/bge-large-zh-v1.5 (local)
@@ -61,7 +61,8 @@ src/copilot/
 │   ├── rabbitmq/              # RabbitMQ publisher + consumers
 │   ├── minio/                 # MinIO storage client
 │   ├── milvus/                # Milvus vector client
-│   ├── llamaindex/            # LlamaIndex stores (Milvus dense + in-process BM25)
+│   ├── llamaindex/            # LlamaIndex stores (Milvus dense, child + parent collections)
+│   ├── elasticsearch/         # ES lexical leg (chunk index: BM25 scoring, query-time ACL)
 │   └── langchain/             # LLM, Embedding, Reranker factories
 ├── interfaces/                # Interface Layer (API routers)
 │   ├── auth/router.py
@@ -159,7 +160,7 @@ Use RabbitMQ for:
 
 All long-running jobs must be asynchronous.
 
-Consumer chain: parse → embed (BGE) → index (Milvus; BM25 reads the DB corpus directly, no separate index)
+Consumer chain: parse → embed (BGE) → index (Milvus children+parents via mean-of-children vectors; Elasticsearch dual-write for the lexical leg)
 
 ---
 
@@ -168,7 +169,7 @@ Consumer chain: parse → embed (BGE) → index (Milvus; BM25 reads the DB corpu
 Always use Hybrid Search:
 
 ```
-Milvus (vector) + in-process BM25 (rank_bm25 + jieba)
+Milvus (vector: child + parent collections) + Elasticsearch (lexical BM25, query-time ACL/version filters)
 ↓
 Merge & Deduplicate
 ↓

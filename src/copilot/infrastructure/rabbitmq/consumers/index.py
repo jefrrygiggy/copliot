@@ -63,6 +63,7 @@ class IndexConsumer:
         embedder: Any = None,
         cache: Any = None,
         ingestor: Any = None,
+        es_pipeline: Any = None,
         connection_factory: Any = None,
         runner: ConsumerRunner | None = None,
         failure_marker: Any = None,
@@ -76,6 +77,10 @@ class IndexConsumer:
         # Injectable ingestor namespace so tests avoid Milvus. Must expose
         # build_text_nodes / delete_document_from_stores / ingest_nodes.
         self._ingestor = ingestor
+        # Injectable Elasticsearch pipeline namespace so tests avoid ES. Must
+        # expose es_index_nodes / es_delete_document_version (lexical leg —
+        # ES write failure fails the stage exactly like a Milvus failure).
+        self._es_pipeline = es_pipeline
         self._connection_factory = connection_factory
         self._runner = runner
         self._failure_marker = failure_marker or (
@@ -111,6 +116,14 @@ class IndexConsumer:
         from copilot.infrastructure.llamaindex import ingest
 
         return ingest
+
+    def _get_es_pipeline(self) -> Any:
+        """ES lexical-leg write/delete namespace (lazy, injectable for tests)."""
+        if self._es_pipeline is not None:
+            return self._es_pipeline
+        from copilot.infrastructure.elasticsearch import pipeline
+
+        return pipeline
 
     async def start(self) -> None:
         runner = self._runner or ConsumerRunner(
@@ -213,21 +226,45 @@ class IndexConsumer:
                     return
 
                 # 4) Idempotent vector write (delete + re-insert heals partials).
-                embeddings = await self._resolve_embeddings(chunks)
+                children = [
+                    c for c in chunks if getattr(c, "chunk_type", "child") == "child"
+                ]
+                parents = [
+                    c for c in chunks if getattr(c, "chunk_type", "child") == "parent"
+                ]
+                embeddings = await self._resolve_embeddings(children)
+                parent_embeddings = _parent_mean_embeddings(chunks, embeddings)
                 ingestor = self._get_ingestor()
+                es_pipeline = self._get_es_pipeline()
                 if not await is_version_processable(repo, outbox, document_id, event_version):
                     await session.rollback()
                     return
                 await self._delete_version_vectors(
                     ingestor, document_id, event_version
                 )
+                await ingestor.delete_parent_document_version(
+                    document_id, event_version
+                )
+                # Lexical leg (ES) delete mirrors the dense delete: the retried
+                # event must converge instead of duplicating indexed chunks.
+                await es_pipeline.es_delete_document_version(
+                    document_id, event_version
+                )
                 index_document = await self._version_metadata_view(
                     repo, document, document_id, event_version
                 )
-                nodes = ingestor.build_text_nodes(
-                    chunks, index_document, embeddings
+                child_nodes = ingestor.build_text_nodes(
+                    children, index_document, embeddings
                 )
-                await ingestor.ingest_nodes(nodes)
+                parent_nodes = ingestor.build_parent_text_nodes(
+                    parents, index_document, parent_embeddings
+                )
+                await ingestor.ingest_nodes(child_nodes)
+                await ingestor.ingest_parent_nodes(parent_nodes)
+                # Lexical leg (ES) dual-write: same nodes, same failure path —
+                # an ES write failure rolls the stage back exactly like a
+                # Milvus failure (ES is a required leg, not best-effort).
+                await es_pipeline.es_index_nodes(child_nodes + parent_nodes)
 
                 # 5) Guarded transition INDEXING -> INDEXED. No next-stage
                 # publish (terminal stage); completion is signaled by the
@@ -356,6 +393,37 @@ def _document_repo(session: Any) -> Any:
     from copilot.infrastructure.repositories.document import DocumentRepository
 
     return DocumentRepository(session)
+
+
+def _parent_mean_embeddings(
+    chunks: list[Any], child_embeddings: dict[str, list[float]]
+) -> dict[str, list[float]]:
+    """Derive parent vectors as the normalized mean of their children's.
+
+    BGE's 512-token window cannot embed a ~1000-token parent without
+    truncation; the mean of its children's embeddings approximates the
+    section's topic vector at zero extra embedding cost. Parents without any
+    embedded child get no vector (they are still lexically indexed in ES).
+    """
+    import math
+
+    groups: dict[str, list[list[float]]] = {}
+    for chunk in chunks:
+        if getattr(chunk, "chunk_type", "child") != "child":
+            continue
+        parent_id = getattr(chunk, "parent_chunk_id", None)
+        vector = child_embeddings.get(str(chunk.id))
+        if not parent_id or not vector:
+            continue
+        groups.setdefault(str(parent_id), []).append(vector)
+
+    parent_embeddings: dict[str, list[float]] = {}
+    for parent_id, vectors in groups.items():
+        dim = len(vectors[0])
+        mean = [sum(vector[i] for vector in vectors) / len(vectors) for i in range(dim)]
+        norm = math.sqrt(sum(component * component for component in mean)) or 1.0
+        parent_embeddings[parent_id] = [component / norm for component in mean]
+    return parent_embeddings
 
 
 def _gap_repo(session: Any) -> Any:

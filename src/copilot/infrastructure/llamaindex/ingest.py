@@ -4,10 +4,12 @@ Embeddings are pre-computed upstream (Redis cache or ``aembed_documents`` in
 the embedding consumer) and attached to ``TextNode``\\ s; an
 ``IngestionPipeline`` with *empty* transformations forwards them straight to
 ``MilvusVectorStore.async_add`` (``arun`` writes only nodes whose
-``embedding`` is non-None). The BM25 leg of retrieval no longer has its own
-index - it scores the chunk corpus directly from MySQL
-(:func:`copilot.infrastructure.llamaindex.bm25.bm25_aretrieve`) - so there is
-no ES double-write to keep in sync.
+``embedding`` is non-None). Child nodes go to the main collection; parent
+(section-level) nodes — whose vectors are the normalized mean of their
+children's — go to the dedicated parent collection
+(:func:`ingest_parent_nodes`). The lexical leg is served by Elasticsearch,
+dual-written from the index consumer
+(:mod:`copilot.infrastructure.elasticsearch.pipeline`).
 
 ACL provenance (``department_ids``/``role_ids`` comma-joined, ``title``,
 ``filename``, ``chunk_index``) is stored as first-class scalar fields so
@@ -27,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Sequence
+from typing import Any
 
 from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.schema import (
@@ -39,7 +42,10 @@ from copilot.infrastructure.database.models.document import (
     DocumentChunkModel,
     DocumentModel,
 )
-from copilot.infrastructure.llamaindex.vector_stores import get_milvus_vector_store
+from copilot.infrastructure.llamaindex.vector_stores import (
+    get_milvus_parent_vector_store,
+    get_milvus_vector_store,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +121,62 @@ def build_text_nodes(
     return nodes
 
 
+def build_parent_text_nodes(
+    parent_chunks: Sequence[DocumentChunkModel],
+    document: DocumentModel,
+    parent_embeddings: dict[str, list[float]],
+) -> list[TextNode]:
+    """Build TextNodes for parent (section-level) chunks from mean-of-children vectors.
+
+    Parents are retrieval candidates for the dual-path dense/lexical legs. A
+    parent whose derived vector is missing (e.g. no children embedded) is still
+    built with ``embedding=None``; ``ingest_parent_nodes`` skips those. The
+    lexical leg always indexes the parent's text via Elasticsearch.
+    """
+    department_ids = [acl.department_id for acl in document.acl_entries if acl.department_id]
+    role_ids = [acl.role_id for acl in document.acl_entries if acl.role_id]
+    doc_id = str(document.id)
+
+    nodes: list[TextNode] = []
+    for chunk in parent_chunks:
+        chunk_metadata = getattr(chunk, "chunk_metadata", {}) or {}
+        document_version = int(
+            getattr(chunk, "document_version", None)
+            or getattr(document, "active_version", None)
+            or getattr(document, "version", 1)
+        )
+        node = TextNode(
+            id_=str(chunk.id),
+            text=chunk.chunk_text,
+            embedding=parent_embeddings.get(str(chunk.id)),
+            relationships={
+                NodeRelationship.SOURCE: RelatedNodeInfo(node_id=doc_id),
+            },
+            metadata={
+                "department_ids": ",".join(department_ids),
+                "role_ids": ",".join(role_ids),
+                "title": document.title,
+                "filename": document.filename,
+                "chunk_index": chunk.chunk_index,
+                "document_version": document_version,
+                "chunk_hash": chunk.chunk_hash,
+                "chunk_type": "parent",
+                "parent_chunk_id": "",
+                "chunk_strategy": getattr(chunk, "chunk_strategy", "fixed_window"),
+                "section_title": chunk_metadata.get("section_title", ""),
+                "heading_path": chunk_metadata.get("heading_path", []),
+                "element_ids": chunk_metadata.get("element_ids", []),
+                "element_types": chunk_metadata.get("element_types", []),
+                "page_start": chunk_metadata.get("page_start"),
+                "page_end": chunk_metadata.get("page_end"),
+                "token_count": chunk_metadata.get("token_count", 0),
+                "parser": chunk_metadata.get("parser", ""),
+            },
+        )
+        nodes.append(node)
+    return nodes
+
+
 async def ingest_nodes(nodes: list[TextNode]) -> None:
     """Write nodes to the Milvus v2 collection.
 
@@ -135,19 +197,67 @@ async def ingest_nodes(nodes: list[TextNode]) -> None:
     await pipeline.arun(nodes=nodes)
 
 
+async def ingest_parent_nodes(nodes: list[TextNode]) -> None:
+    """Write parent nodes to the dedicated Milvus parent collection.
+
+    Same empty-transformations contract as :func:`ingest_nodes`: nodes carry
+    pre-computed embeddings (the normalized mean of their children's vectors)
+    and nodes without an embedding are skipped by the pipeline.
+    """
+    if not nodes:
+        return
+
+    parent_vs = get_milvus_parent_vector_store()
+    pipeline = IngestionPipeline(transformations=[], vector_store=parent_vs)
+    await pipeline.arun(nodes=nodes)
+
+
 async def delete_document_from_stores(
     document_id: str,
     document_version: int | None = None,
 ) -> None:
     """Idempotent pre-index cleanup: drop a document's nodes from the v2 store.
 
-    Only Milvus is touched - BM25 reads from the DB ``document_chunks`` table,
-    which is managed by the parse/delete pipeline (not here). A failed delete
-    must not abort the (re)insert; re-insert with the same ``id_`` upserts in
-    place, so a lingering stale node simply gets overwritten rather than
-    duplicated.
+    Deletes the CHILD collection (dense leg). The parent collection is cleaned
+    by :func:`delete_parent_document_version`, called alongside this from the
+    index consumer. A failed delete must not abort the (re)insert; re-insert
+    with the same ``id_`` upserts in place, so a lingering stale node simply
+    gets overwritten rather than duplicated.
     """
     milvus_vs = get_milvus_vector_store()
+    try:
+        await _delete_version_from_store(milvus_vs, document_id, document_version)
+    except Exception:
+        logger.warning(
+            "Milvus delete failed for doc %s version %s",
+            document_id,
+            document_version,
+            exc_info=True,
+        )
+
+
+async def delete_parent_document_version(
+    document_id: str,
+    document_version: int,
+) -> None:
+    """Drop one document version's parent nodes from the parent collection."""
+    parent_vs = get_milvus_parent_vector_store()
+    try:
+        await _delete_version_from_store(parent_vs, document_id, document_version)
+    except Exception:
+        logger.warning(
+            "Milvus parent delete failed for doc %s version %s",
+            document_id,
+            document_version,
+            exc_info=True,
+        )
+
+
+async def _delete_version_from_store(
+    milvus_vs: Any,
+    document_id: str,
+    document_version: int | None,
+) -> None:
     try:
         if document_version is None:
             # Backward-compatible hard-delete / legacy re-index cleanup.

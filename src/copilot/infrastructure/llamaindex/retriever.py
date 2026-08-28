@@ -1,26 +1,25 @@
 """HybridLlamaRetriever - LlamaIndex hybrid retriever over the v2 stores.
 
 Reads from the project's v2 LlamaIndex dense store
-(:func:`get_milvus_vector_store`) plus an **in-process** BM25 scorer
-(:mod:`copilot.infrastructure.llamaindex.bm25`) instead of a separate
-Elasticsearch index. Dense (Milvus) and BM25 (DB corpus + ``rank_bm25``)
-results are fetched from each leg's native path and merged with Reciprocal
-Rank Fusion (RRF, k=60) in Python.
+(:func:`get_milvus_vector_store`) plus the **Elasticsearch lexical leg**
+(:mod:`copilot.infrastructure.elasticsearch.retrieval`, BM25-scored inverted
+index, restored 2026-08-28 replacing the in-process rank_bm25 fit). Dense
+(Milvus) and lexical (ES) results are fetched from each leg's native path and
+merged with Reciprocal Rank Fusion (RRF, k=60) in Python.
 
 Why NOT ``QueryFusionRetriever``?
     ``QueryFusionRetriever._run_async_queries`` calls
     ``asyncio.gather(*tasks)`` *without* ``return_exceptions=True``, so a
     failure in any single sub-retriever (e.g. Milvus down) propagates and
     aborts the whole ``aretrieve()`` call. Contract B *requires* per-retriever
-    degradation (Milvus fail -> BM25-only, BM25 fail -> dense-only, both fail ->
-    ``[]``). So each leg is called **separately** inside its own ``try/except``
-    and the two ``NodeWithScore`` lists are RRF-merged here.
+    degradation (Milvus fail -> lexical-only, ES fail -> dense-only, both fail
+    -> ``[]``). So each leg is called **separately** inside its own
+    ``try/except`` and the two ``NodeWithScore`` lists are RRF-merged here.
 
 The two legs have **separate failure domains**: dense needs the embedding
-service + Milvus; BM25 needs MySQL + ``rank_bm25``. So an embedding
-outage still yields BM25-only results (preserves BC-011), and a Milvus
-outage still yields BM25-only results - the BM25 leg no longer shares an
-external dependency with dense (it used to be Milvus + ES, both infra).
+service + Milvus; lexical needs Elasticsearch. So an embedding outage still
+yields lexical-only results (preserves BC-011), and a Milvus outage still
+yields lexical-only results.
 
 ACL pre-filter (the ``accessible_document_ids`` list):
     * ``None``  -> admin / no filter pushed down.
@@ -30,9 +29,8 @@ ACL pre-filter (the ``accessible_document_ids`` list):
           value=ids, operator=FilterOperator.IN))`` on the
           ``VectorIndexRetriever`` constructor (Milvus supports ``IN``
           natively -> ``document_id in [...]``).
-        - BM25: a SQL ``WHERE document_id IN (ids)`` pushed down at the
-          repository layer when loading the corpus (see
-          :func:`DocumentRepository.list_documents_with_chunks_for_bm25`).
+        - Elasticsearch: a ``terms`` filter on ``document_id`` in the bool
+          query, alongside the per-doc active-version OR-of-pairs filter.
           ACL is a pre-filter on BOTH legs, never a post-fetch filter.
 
 The class still subclasses :class:`BaseRetriever` so the existing
@@ -45,7 +43,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from llama_index.core.embeddings.mock_embed_model import MockEmbedding
 from llama_index.core.indices.vector_store import VectorStoreIndex
@@ -62,6 +60,7 @@ from llama_index.core.vector_stores.types import (
 from copilot.config import settings
 from copilot.infrastructure.langchain.embeddings import aembed_query
 from copilot.infrastructure.llamaindex.vector_stores import (
+    get_milvus_parent_vector_store,
     get_milvus_vector_store,
 )
 from copilot.infrastructure.monitoring.metrics import (
@@ -91,6 +90,31 @@ def _mock_embed() -> Any:
 # ---------------------------------------------------------------------------
 # RRF
 # ---------------------------------------------------------------------------
+def _dedup_key(nws: NodeWithScore) -> str:
+    """Stable content-identity key for fusion dedup.
+
+    Prefers ``chunk_hash`` (sha256 of the rendered chunk text) so the SAME
+    content indexed under different chunk ids — e.g. boilerplate copied across
+    documents — collapses into one fused result instead of occupying several
+    top-k slots. Falls back to the node id for legacy nodes without a hash.
+    """
+    meta = getattr(nws.node, "metadata", None) or {}
+    return str(meta.get("chunk_hash") or getattr(nws.node, "id_", "") or nws.node.hash)
+
+
+def _dedupe_nodes(nodes: Sequence[NodeWithScore]) -> list[NodeWithScore]:
+    """Keep the first occurrence per dedup key (preserves incoming order)."""
+    seen: set[str] = set()
+    out: list[NodeWithScore] = []
+    for nws in nodes:
+        key = _dedup_key(nws)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(nws)
+    return out
+
+
 def _reciprocal_rank_fusion(
     result_lists: Sequence[list[NodeWithScore]],
     top_k: int,
@@ -100,29 +124,50 @@ def _reciprocal_rank_fusion(
 
     Each list is ranked by its own ``.score`` (desc); a node's contribution
     from a list is ``1 / (k + rank)``. Nodes appearing in several lists have
-    their contributions summed. Dedup is by the stable chunk id
-    (``node.id_``), falling back to ``node.hash`` only for legacy nodes that
-    do not carry an id.  A duplicate returned twice by the same retrieval leg
-    contributes only once.
+    their contributions summed. Dedup is by content identity
+    (:func:`_dedup_key`, chunk_hash preferred) — cross-document duplicates of
+    the same text keep only the highest-ranked representative, and the other
+    source document ids are recorded in the kept node's metadata as
+    ``duplicate_doc_ids`` so citations can still attribute them. A duplicate
+    returned twice by the same retrieval leg contributes only once.
     """
     fused: dict[str, NodeWithScore] = {}
+    source_doc_ids: dict[str, set[str]] = {}
     for results in result_lists:
         ranked = sorted(results, key=lambda x: x.score or 0.0, reverse=True)
         seen_in_list: set[str] = set()
         for rank, nws in enumerate(ranked):
-            chunk_id = str(getattr(nws.node, "id_", "") or nws.node.hash)
-            if chunk_id in seen_in_list:
+            key = _dedup_key(nws)
+            if key in seen_in_list:
                 continue
-            seen_in_list.add(chunk_id)
-            if chunk_id not in fused:
-                fused[chunk_id] = NodeWithScore(node=nws.node, score=0.0)
-            fused[chunk_id].score = (
-                fused[chunk_id].score or 0.0
+            seen_in_list.add(key)
+            doc_id = _document_id(nws.node)
+            if key not in fused:
+                fused[key] = NodeWithScore(node=nws.node, score=0.0)
+                source_doc_ids[key] = set()
+            else:
+                logger.debug(
+                    "RRF cross-document duplicate collapsed (key=%s, doc=%s)",
+                    key[:16],
+                    doc_id,
+                )
+            if doc_id:
+                source_doc_ids[key].add(doc_id)
+            fused[key].score = (
+                fused[key].score or 0.0
             ) + 1.0 / (k + rank)
 
     out = sorted(fused.values(), key=lambda x: x.score or 0.0, reverse=True)
     for n in out:
         n.score = float(n.score or 0.0)
+        key = _dedup_key(n)
+        kept_doc = _document_id(n.node)
+        others = source_doc_ids.get(key, set()) - {kept_doc}
+        if others:
+            n.node.metadata = {
+                **(n.node.metadata or {}),
+                "duplicate_doc_ids": sorted(others),
+            }
     return out[:top_k]
 
 
@@ -242,6 +287,8 @@ def _node_to_dict(nws: NodeWithScore, source_label: str = "") -> dict:
         "page_end": meta.get("page_end"),
         "token_count": meta.get("token_count", 0) or 0,
         "parser": meta.get("parser", "") or "",
+        "chunk_hash": meta.get("chunk_hash", "") or "",
+        "duplicate_doc_ids": meta.get("duplicate_doc_ids") or [],
     }
 
 
@@ -252,15 +299,17 @@ def _build_milvus_retriever(
     accessible_document_ids: list[str] | None,
     top_k: int,
     active_document_versions: Mapping[str, int] | None = None,
+    store: Any | None = None,
 ) -> VectorIndexRetriever:
     """Build a dense Milvus retriever with the ACL IN filter pushed down.
 
     Filters are constructor-only on ``VectorIndexRetriever`` (QueryBundle has
     no ``filters`` field), so a fresh retriever is built per request to honor
     the per-user ACL set. Milvus translates ``FilterOperator.IN`` natively
-    into ``document_id in [...]``.
+    into ``document_id in [...]``. ``store`` selects the collection: children
+    (default, main collection) or parents (``get_milvus_parent_vector_store``).
     """
-    store = get_milvus_vector_store()
+    store = store or get_milvus_vector_store()
     index = VectorStoreIndex.from_vector_store(store, embed_model=_mock_embed())
 
     filter_parts: list[MetadataFilter | MetadataFilters] = []
@@ -310,37 +359,46 @@ async def _milvus_aretrieve(
     top_k: int,
     accessible_document_ids: list[str] | None,
     active_document_versions: Mapping[str, int] | None = None,
+    store: Any | None = None,
 ) -> list[NodeWithScore]:
     """Dense retrieval from Milvus. Caller handles try/except + degradation."""
     retriever = _build_milvus_retriever(
         accessible_document_ids,
         top_k,
         active_document_versions,
+        store=store,
     )
     bundle = QueryBundle(query_str=query, embedding=query_vector)
     return await retriever.aretrieve(bundle)
 
 
-async def _bm25_aretrieve(
+async def _lexical_aretrieve(
     query: str,
     top_k: int,
     accessible_document_ids: list[str] | None,
     active_document_versions: Mapping[str, int] | None = None,
+    chunk_type: str = "child",
 ) -> list[NodeWithScore]:
-    """In-process BM25 retrieval over the DB chunk corpus.
+    """Lexical (BM25-scored) retrieval over the Elasticsearch chunk index.
 
-    Thin delegate to :func:`copilot.infrastructure.llamaindex.bm25.bm25_aretrieve`
-    kept as a module-level seam so unit tests can mock it (the DB/rank_bm25
-    internals are exercised separately in ``test_bm25_retriever``). Caller
+    Thin delegate to
+    :func:`copilot.infrastructure.elasticsearch.retrieval.es_lexical_aretrieve`
+    kept as a module-level seam so unit tests can mock it (the ES query
+    construction is exercised separately in ``test_es_retrieval``). Caller
     handles try/except + degradation.
-    """
-    from copilot.infrastructure.llamaindex.bm25 import bm25_aretrieve
 
-    return await bm25_aretrieve(
+    Replaced the in-process ``rank_bm25`` fit (deleted 2026-08-28): ES answers
+    from a global inverted index with query-time ACL/version filters instead
+    of re-fitting a BM25Okapi per ACL scope over a pre-filtered corpus.
+    """
+    from copilot.infrastructure.elasticsearch.retrieval import es_lexical_aretrieve
+
+    return await es_lexical_aretrieve(
         query,
         top_k,
         accessible_document_ids,
         active_document_versions=active_document_versions,
+        chunk_type=chunk_type,
     )
 
 
@@ -384,11 +442,26 @@ class HybridLlamaRetriever(BaseRetriever):
         top_k: int = 20,
         *,
         accessible_document_ids: list[str] | None = None,
+        retrieval_mode: Literal["hybrid", "dense", "bm25"] | None = None,
     ) -> list[dict]:
         """Hybrid Milvus(dense) + in-process BM25 retrieval, RRF-fused, as dicts.
 
         See module docstring for the degradation + ACL contract.
         """
+        if retrieval_mode not in {None, "hybrid", "dense", "bm25"}:
+            raise ValueError(f"unsupported retrieval mode: {retrieval_mode}")
+
+        # Production callers omit retrieval_mode and obey the configured
+        # hybrid switch. Evaluation callers pass an explicit mode so a single
+        # process can compare Dense/BM25/Hybrid without mutating global state.
+        effective_mode: Literal["hybrid", "dense", "bm25"] = (
+            retrieval_mode
+            if retrieval_mode is not None
+            else "hybrid"
+            if settings.HYBRID_RETRIEVAL_ENABLED
+            else "dense"
+        )
+
         # ACL: empty accessible set -> user sees nothing.
         if accessible_document_ids is not None and len(accessible_document_ids) == 0:
             return []
@@ -406,21 +479,23 @@ class HybridLlamaRetriever(BaseRetriever):
         if not active_document_versions:
             return []
 
-        # Embed query; on failure degrade to BM25-only (BC-011). BM25 needs no
-        # vector, so unlike the old ES leg it still yields results here.
+        # Embed only for modes that need the dense leg. BM25-only ablation must
+        # not pay embedding latency or depend on the embedding service.
         query_vector: list[float] = []
-        try:
-            query_vector = await aembed_query(query)
-        except Exception as e:
-            logger.warning("Embedding unavailable, degrading to BM25-only: %s", e)
-            degradation_events_total.labels(component="embedding").inc()
-            query_vector = []
+        if effective_mode in {"hybrid", "dense"}:
+            try:
+                query_vector = await aembed_query(query)
+            except Exception as e:
+                logger.warning("Embedding unavailable, degrading to lexical-only: %s", e)
+                degradation_events_total.labels(component="embedding").inc()
+                query_vector = []
 
         milvus_nodes: list[NodeWithScore] = []
-        bm25_nodes: list[NodeWithScore] = []
+        lexical_nodes: list[NodeWithScore] = []
+        parent_top_k = int(getattr(settings, "RETRIEVAL_PARENT_TOP_K", 4))
 
         # Milvus (dense). Skipped entirely when there is no query vector.
-        if query_vector:
+        if effective_mode in {"hybrid", "dense"} and query_vector:
             try:
                 milvus_nodes = await _milvus_aretrieve(
                     query,
@@ -430,29 +505,63 @@ class HybridLlamaRetriever(BaseRetriever):
                     active_document_versions,
                 )
             except Exception as e:
-                logger.warning("Milvus unavailable, degrading to BM25-only: %s", e)
+                logger.warning("Milvus unavailable, degrading to lexical-only: %s", e)
                 degradation_events_total.labels(component="milvus").inc()
-        # else: embedding failure -> BM25-only (the embedding component already
-        # recorded its own degradation event above; no separate milvus event).
 
-        # BM25 (in-process, DB corpus). Always attempted so a missing vector
-        # still yields results - UNLESS this is a dense-only ablation run
-        # (HYBRID_RETRIEVAL_ENABLED false), where the BM25 leg is deliberately
-        # skipped to measure the value hybrid+RRF adds over pure vector search.
-        hybrid_enabled = settings.HYBRID_RETRIEVAL_ENABLED
-        if not hybrid_enabled:
-            logger.debug("HYBRID_RETRIEVAL_ENABLED=false -> dense-only (no BM25, no RRF)")
-        if hybrid_enabled:
+            # Parent (section-level) dense recall: a second query over the
+            # parent collection so long queries can match whole sections, not
+            # only 360-token children. Failure degrades to children-only.
             try:
-                bm25_nodes = await _bm25_aretrieve(
+                parent_dense = await _milvus_aretrieve(
+                    query,
+                    query_vector,
+                    parent_top_k,
+                    accessible_document_ids,
+                    active_document_versions,
+                    store=get_milvus_parent_vector_store(),
+                )
+                milvus_nodes = _dedupe_nodes(milvus_nodes + parent_dense)
+            except Exception as e:
+                logger.warning(
+                    "Milvus parent query failed; child results only: %s", e
+                )
+                degradation_events_total.labels(component="milvus").inc()
+        # else: embedding failure -> lexical-only (the embedding component
+        # already recorded its own degradation event above; no separate milvus
+        # event).
+
+        # The lexical (ES) leg is attempted for the hybrid and BM25-only
+        # evaluation modes ("bm25" is kept as the mode literal: ES scores with
+        # BM25 too, and evaluation scripts pass it explicitly).
+        if effective_mode in {"hybrid", "bm25"}:
+            try:
+                lexical_nodes = await _lexical_aretrieve(
                     query,
                     top_k,
                     accessible_document_ids,
                     active_document_versions,
                 )
             except Exception as e:
-                logger.warning("BM25 unavailable, degrading to Milvus-only: %s", e)
-                degradation_events_total.labels(component="bm25").inc()
+                logger.warning(
+                    "Elasticsearch unavailable, degrading to Milvus-only: %s", e
+                )
+                degradation_events_total.labels(component="elasticsearch").inc()
+
+            # Parent lexical recall from the same ES index (chunk_type filter).
+            try:
+                parent_lexical = await _lexical_aretrieve(
+                    query,
+                    parent_top_k,
+                    accessible_document_ids,
+                    active_document_versions,
+                    chunk_type="parent",
+                )
+                lexical_nodes = _dedupe_nodes(lexical_nodes + parent_lexical)
+            except Exception as e:
+                logger.warning(
+                    "ES parent query failed; child results only: %s", e
+                )
+                degradation_events_total.labels(component="elasticsearch").inc()
 
         # Storage filters are an optimisation/security boundary, not the sole
         # guard: adapters and caches can return stale rows. Revalidate each leg
@@ -460,15 +569,20 @@ class HybridLlamaRetriever(BaseRetriever):
         milvus_nodes = _filter_active_nodes(
             milvus_nodes, active_document_versions
         )
-        bm25_nodes = _filter_active_nodes(bm25_nodes, active_document_versions)
+        lexical_nodes = _filter_active_nodes(lexical_nodes, active_document_versions)
 
-        if hybrid_enabled:
+        if effective_mode == "hybrid":
             # RRF-merge the two lists (k=60), dedup by stable chunk id.
-            fused = _reciprocal_rank_fusion([milvus_nodes, bm25_nodes], top_k=top_k)
-        else:
+            fused = _reciprocal_rank_fusion([milvus_nodes, lexical_nodes], top_k=top_k)
+        elif effective_mode == "dense":
             # Dense-only ablation: no fusion, preserve raw cosine ranking.
             fused = sorted(
                 milvus_nodes, key=lambda x: x.score or 0.0, reverse=True
+            )[:top_k]
+        else:
+            # BM25-only ablation: preserve native BM25 ranking.
+            fused = sorted(
+                lexical_nodes, key=lambda x: x.score or 0.0, reverse=True
             )[:top_k]
 
         # Deliberately repeat the pair guard on the fused boundary. Besides
@@ -482,7 +596,7 @@ class HybridLlamaRetriever(BaseRetriever):
         # histogram. Multi-query callers invoke aretrieve once per query, so each
         # call's per-source count is an independent observation (correct).
         retrieval_hits_total.labels(source="milvus").observe(len(milvus_nodes))
-        retrieval_hits_total.labels(source="bm25").observe(len(bm25_nodes))
+        retrieval_hits_total.labels(source="elasticsearch").observe(len(lexical_nodes))
 
         return [_node_to_dict(n) for n in fused]
 
@@ -542,6 +656,8 @@ class HybridLlamaRetriever(BaseRetriever):
                     "page_end": doc.get("page_end"),
                     "token_count": doc.get("token_count", 0),
                     "parser": doc.get("parser", ""),
+                    "chunk_hash": doc.get("chunk_hash", ""),
+                    "duplicate_doc_ids": doc.get("duplicate_doc_ids", []),
                 },
             )
             nodes.append(NodeWithScore(node=node, score=doc.get("score", 0.0)))

@@ -21,6 +21,7 @@ class ChatSessionDTO:
     user_id: str
     title: str
     summary: str | None = None
+    facts: list[str] | None = None
     strategy: str | None = None
     created_at: str | None = None
     updated_at: str | None = None

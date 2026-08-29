@@ -363,6 +363,9 @@ class _FakeChatRepo:
     async def update_session_summary(self, session_id: str, summary: str) -> None:
         return None
 
+    async def update_session_facts(self, session_id: str, facts: list[str]) -> None:
+        return None
+
     async def update_session_strategy(self, session_id: str, strategy: str | None) -> None:
         return None
 
@@ -467,6 +470,9 @@ class _FakeChatCache:
     async def set_conversation_memory(
         self, session_id: str, memory: str, ttl: int = 3600
     ) -> None:
+        return None
+
+    async def get_conversation_memory(self, session_id: str) -> str | None:
         return None
 
 

@@ -170,6 +170,8 @@ class ChatRepositoryPort(Protocol):
 
     async def update_session_summary(self, session_id: str, summary: str) -> None: ...
 
+    async def update_session_facts(self, session_id: str, facts: list[str]) -> None: ...
+
     async def update_session_strategy(self, session_id: str, strategy: str | None) -> None: ...
 
 
@@ -444,6 +446,8 @@ class ChatCachePort(Protocol):
     async def set_conversation_memory(
         self, session_id: str, memory: str, ttl: int = 3600
     ) -> None: ...
+
+    async def get_conversation_memory(self, session_id: str) -> str | None: ...
 
 
 @runtime_checkable

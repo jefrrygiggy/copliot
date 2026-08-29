@@ -101,6 +101,20 @@ class _FakeChatRepo:
                 user_id=session.user_id,
                 title=session.title,
                 summary=summary,
+                facts=session.facts,
+                created_at=session.created_at,
+                updated_at=session.updated_at,
+            )
+
+    async def update_session_facts(self, session_id: str, facts: list[str]) -> None:
+        session = self._sessions.get(session_id)
+        if session is not None:
+            self._sessions[session_id] = ChatSessionDTO(
+                id=session.id,
+                user_id=session.user_id,
+                title=session.title,
+                summary=session.summary,
+                facts=list(facts),
                 created_at=session.created_at,
                 updated_at=session.updated_at,
             )
@@ -200,6 +214,40 @@ def ids() -> _SeqId:
 @pytest.fixture
 def llm() -> _RecordingLlm:
     return _RecordingLlm("LLM 兜底回复")
+
+
+class _FakeCache:
+    """In-memory ChatCachePort: history + summary + conversation memory."""
+
+    def __init__(self) -> None:
+        self.history: dict[str, list[dict[str, str]]] = {}
+        self.summaries: dict[str, str] = {}
+        self.memories: dict[str, str] = {}
+        self.memory_ttls: dict[str, int] = {}
+
+    async def get_history(self, session_id: str):
+        return self.history.get(session_id)
+
+    async def set_history(self, session_id: str, history, ttl: int = 3600) -> None:
+        self.history[session_id] = list(history)
+
+    async def get_summary(self, session_id: str):
+        return self.summaries.get(session_id)
+
+    async def set_summary(self, session_id: str, summary: str, ttl: int = 3600) -> None:
+        self.summaries[session_id] = summary
+
+    async def get_conversation_memory(self, session_id: str):
+        return self.memories.get(session_id)
+
+    async def set_conversation_memory(self, session_id: str, memory: str, ttl: int = 3600) -> None:
+        self.memories[session_id] = memory
+        self.memory_ttls[session_id] = ttl
+
+
+@pytest.fixture
+def cache() -> _FakeCache:
+    return _FakeCache()
 
 
 @pytest.fixture
@@ -375,3 +423,117 @@ class TestStreamChat:
 class TestSummaryThreshold:
     def test_threshold_value(self) -> None:
         assert SUMMARY_THRESHOLD == 20
+
+
+class TestConversationMemoryInjection:
+    """Key facts extracted at compression time are injected as a system prefix."""
+
+    async def test_cache_hit_injects_summary_and_facts(
+        self,
+        chat_repo: _FakeChatRepo,
+        uow: _FakeUnitOfWork,
+        ids: _SeqId,
+        llm: _RecordingLlm,
+        cache: _FakeCache,
+    ) -> None:
+        cache.history["sess-1"] = [{"role": "user", "content": "问年假"}]
+        cache.summaries["sess-1"] = "用户在咨询考勤制度"
+        cache.memories["sess-1"] = "用户是财务部"
+        svc = ChatService(
+            uow,
+            cache=cache,
+            llm_factory=lambda: llm,
+            rag_engine_factory=lambda: _FakeRagEngine(),
+            ids=ids,
+        )
+
+        history = await svc._get_conversation_history("sess-1")
+
+        assert history[0]["content"] == "[对话摘要] 用户在咨询考勤制度"
+        assert history[1]["content"] == "[关键事实] 用户是财务部"
+        assert history[2] == {"role": "user", "content": "问年假"}
+        assert history[0]["role"] == "system" and history[1]["role"] == "system"
+
+    async def test_db_fallback_injects_facts(
+        self,
+        chat_repo: _FakeChatRepo,
+        uow: _FakeUnitOfWork,
+        ids: _SeqId,
+        llm: _RecordingLlm,
+    ) -> None:
+        # No cache -> DB fallback must still inject the durable facts.
+        chat_repo._sessions["sess-1"] = ChatSessionDTO(
+            id="sess-1",
+            user_id="user123",
+            title="S",
+            summary="用户在咨询考勤制度",
+            facts=["用户是财务部", "年假20天"],
+        )
+        await chat_repo.add_message(
+            ChatMessageDTO(id="m1", session_id="sess-1", role="user", content="年假呢")
+        )
+        svc = ChatService(
+            uow, cache=None, llm_factory=lambda: llm,
+            rag_engine_factory=lambda: _FakeRagEngine(), ids=ids,
+        )
+
+        history = await svc._get_conversation_history("sess-1")
+
+        assert history[0]["content"] == "[对话摘要] 用户在咨询考勤制度"
+        assert "财务部" in history[1]["content"] and "年假20天" in history[1]["content"]
+
+    async def test_no_double_injection_on_round_trip(
+        self,
+        chat_repo: _FakeChatRepo,
+        uow: _FakeUnitOfWork,
+        ids: _SeqId,
+        llm: _RecordingLlm,
+        cache: _FakeCache,
+    ) -> None:
+        # A cached history that ALREADY carries injected prefixes must not get
+        # them duplicated (strip-then-prepend idempotency).
+        cache.history["sess-1"] = [
+            {"role": "system", "content": "[对话摘要] 用户在咨询考勤制度"},
+            {"role": "system", "content": "[关键事实] 用户是财务部"},
+            {"role": "user", "content": "年假呢"},
+        ]
+        cache.summaries["sess-1"] = "用户在咨询考勤制度"
+        cache.memories["sess-1"] = "用户是财务部"
+        svc = ChatService(
+            uow, cache=cache, llm_factory=lambda: llm,
+            rag_engine_factory=lambda: _FakeRagEngine(), ids=ids,
+        )
+
+        history = await svc._get_conversation_history("sess-1")
+
+        system_msgs = [m for m in history if m["role"] == "system"]
+        assert len(system_msgs) == 2  # exactly one summary + one facts prefix
+        assert history[-1] == {"role": "user", "content": "年假呢"}
+
+    async def test_compression_persists_facts_to_db(
+        self,
+        chat_repo: _FakeChatRepo,
+        uow: _FakeUnitOfWork,
+        ids: _SeqId,
+        cache: _FakeCache,
+    ) -> None:
+        llm = _RecordingLlm("用户在咨询考勤制度\n用户是财务部\n年假20天")
+        chat_repo._sessions["sess-1"] = ChatSessionDTO(
+            id="sess-1", user_id="user123", title="S", summary=None
+        )
+        history = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+            for i in range(SUMMARY_THRESHOLD + 2)
+        ]
+        svc = ChatService(
+            uow, cache=cache, llm_factory=lambda: llm,
+            rag_engine_factory=lambda: _FakeRagEngine(), ids=ids,
+        )
+
+        await svc._compress_history("sess-1", history)
+
+        session = await chat_repo.get_session("sess-1")
+        assert session is not None and session.facts is not None
+        assert "用户是财务部" in session.facts
+        assert cache.memories["sess-1"]  # cache still written for the fast path
+        assert cache.memory_ttls["sess-1"] == 86400 * 7

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from copilot.infrastructure.database.models.base import Base, TimestampMixin, UUIDMixin
@@ -12,6 +12,9 @@ class ChatSessionModel(Base, UUIDMixin, TimestampMixin):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"))
     title: Mapped[str] = mapped_column(String(255), default="")
     summary: Mapped[str] = mapped_column(Text, default="")
+    # Key facts extracted at compression time (preference/fact/entity list).
+    # JSON list of strings; durable fallback for the chat:memory Redis cache.
+    facts: Mapped[list | None] = mapped_column(JSON, nullable=True)
     strategy: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     messages: Mapped[list["ChatMessageModel"]] = relationship(

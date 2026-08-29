@@ -35,6 +35,31 @@ from copilot.domain.chat.exceptions import SessionNotFoundError
 
 SUMMARY_THRESHOLD = 20  # 超过 20 轮触发摘要压缩
 
+# Prefixes injected by _get_conversation_history. Stripped before re-adding so
+# a history read -> inject -> persist -> read round-trip never duplicates them.
+_INJECTED_PREFIXES = ("[对话摘要]", "[关键事实]")
+
+
+def _strip_injected_prefixes(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove leading injected system prefixes (idempotent re-injection)."""
+    while history and history[0].get("role") == "system" and any(
+        str(history[0].get("content", "")).startswith(p) for p in _INJECTED_PREFIXES
+    ):
+        history = history[1:]
+    return history
+
+
+def _build_memory_prefix(
+    summary: str | None, memory: str | None
+) -> list[dict[str, str]]:
+    """Build the system prefix messages for summary + key facts."""
+    prefix: list[dict[str, str]] = []
+    if summary:
+        prefix.append({"role": "system", "content": f"[对话摘要] {summary}"})
+    if memory:
+        prefix.append({"role": "system", "content": f"[关键事实] {memory}"})
+    return prefix
+
 logger = logging.getLogger(__name__)
 
 
@@ -758,40 +783,44 @@ class ChatService:
     async def _get_conversation_history(self, session_id: str) -> list[dict[str, Any]]:
         """Get conversation history from cache, falling back to database.
 
-        If a cached summary exists, it is prepended as a system message so the
-        LLM retains long-term context even after history compression.
+        Durable context is injected as system prefixes (idempotent: injected
+        prefixes are stripped before re-prepending so a round-trip never
+        duplicates them):
+
+        * ``[对话摘要]`` — the compressed summary (DB + cache);
+        * ``[关键事实]`` — key facts extracted at compression time
+          (``chat_sessions.facts`` DB fallback + ``chat:memory`` cache).
         """
         if self._cache is not None:
             try:
                 cached = await self._cache.get_history(session_id)
                 if cached:
                     summary = await self._cache.get_summary(session_id)
-                    if summary and not any(
-                        m.get("role") == "system" for m in cached[:1]
-                    ):
-                        return [
-                            {"role": "system", "content": f"[对话摘要] {summary}"}
-                        ] + cached
-                    return cached
+                    memory = await self._cache.get_conversation_memory(session_id)
+                    body = _strip_injected_prefixes(cached)
+                    prefix = _build_memory_prefix(summary, memory)
+                    return prefix + body
             except Exception:
                 pass
 
         messages = await self._chat_repo.get_messages(session_id)
         history = [{"role": m.role, "content": m.content} for m in messages]
 
+        # Durable context (summary + facts) is injected from the DB regardless
+        # of cache availability — the Redis write is best-effort, not a gate
+        # on whether the LLM sees the long-term context.
         if self._cache is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await self._cache.set_history(session_id, history)
-                # Prepend summary from DB if available
-                chat_session = await self._chat_repo.get_session(session_id)
-                if chat_session and chat_session.summary:
-                    return [
-                        {"role": "system", "content": f"[对话摘要] {chat_session.summary}"}
-                    ] + history
-            except Exception:
-                pass
-
-        return history
+        chat_session = await self._chat_repo.get_session(session_id)
+        summary = chat_session.summary if chat_session else None
+        facts = (
+            list(chat_session.facts)
+            if chat_session is not None and chat_session.facts
+            else None
+        )
+        prefix = _build_memory_prefix(summary, "\n".join(facts) if facts else None)
+        return prefix + history
 
     async def _cache_message(self, session_id: str, message: ChatMessageDTO) -> None:
         """Append a new message to the history cache."""
@@ -836,7 +865,9 @@ class ChatService:
             with contextlib.suppress(Exception):
                 await self._cache.set_summary(session_id, summary)
 
-        # 3. Extract conversation memory (key facts)
+        # 3. Extract conversation memory (key facts) — persist to both the
+        # Redis cache (fast path) and the session row (durable fallback so the
+        # facts survive the cache TTL, mirroring the summary lifecycle).
         if self._cache is not None:
             with contextlib.suppress(Exception):
                 memory_prompt = (
@@ -845,8 +876,12 @@ class ChatService:
                     f"{messages_text}"
                 )
                 memory = _extract_text(await llm.ainvoke(memory_prompt))
+                facts = [line.strip() for line in memory.splitlines() if line.strip()]
                 with contextlib.suppress(Exception):
-                    await self._cache.set_conversation_memory(session_id, memory)
+                    await self._cache.set_conversation_memory(
+                        session_id, memory, ttl=86400 * 7
+                    )
+                await self._chat_repo.update_session_facts(session_id, facts)
 
         # 4. Keep only the most recent 10 turns
         compressed = history[-10:]

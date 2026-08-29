@@ -186,6 +186,16 @@ class ChatRepository(ChatRepositoryPort):
         if chat_session:
             chat_session.summary = summary
 
+    async def update_session_facts(self, session_id: str, facts: list[str]) -> None:
+        """Persist compression-extracted key facts (durable fallback for the
+        Redis ``chat:memory`` cache). ``facts`` is a list of short strings."""
+        result = await self.session.execute(
+            select(ChatSessionModel).where(ChatSessionModel.id == session_id)
+        )
+        chat_session = result.scalar_one_or_none()
+        if chat_session:
+            chat_session.facts = list(facts) if facts else None
+
     async def update_session_strategy(self, session_id: str, strategy: str | None) -> None:
         """Persist the per-session RAG retrieval strategy override.
 
@@ -207,6 +217,7 @@ class ChatRepository(ChatRepositoryPort):
             user_id=str(model.user_id),
             title=model.title,
             summary=model.summary or None,
+            facts=model.facts if isinstance(model.facts, list) else None,
             strategy=model.strategy,
             created_at=_iso(model.created_at),
             updated_at=_iso(model.updated_at),

@@ -18,14 +18,16 @@ The metrics fall into four families mirroring the quant-eval plan:
   the judge's verdict on whether the retrieved chunks are relevant to the
   question - the genuine 0-1 precision metric, distinct from the
   diagnostic ``retrieval_score_avg`` above.
-* **C. Verification** — verdict distribution / grounded_ratio /
-  citation_coverage / hallucination_flags (from ``answer_verification``).
+* **C. Verification** — verdict distribution / grounded_ratio / claim-level
+  citation coverage, validity, correctness and completeness / hallucination
+  flags (from ``answer_verification``).
 * **D. Performance / cost** — latency percentiles, token totals.
 """
 
 from __future__ import annotations
 
 import math
+import random
 import statistics
 from collections.abc import Iterable, Sequence
 
@@ -45,6 +47,8 @@ __all__ = [
     "verdict_distribution",
     "mean",
     "aggregate_slice",
+    "paired_bootstrap",
+    "cluster_paired_bootstrap",
     "THRESHOLDS",
     "gate",
 ]
@@ -307,6 +311,68 @@ def mean(values: Iterable[float]) -> float:
     return round(statistics.fmean(vals), 3) if vals else 0.0
 
 
+_CLARIFICATION_MARKERS = (
+    "请明确",
+    "请具体",
+    "请提供",
+    "请补充",
+    "需要您说明",
+    "具体指",
+    "无法确定您",
+    "信息不足",
+)
+_REFUSAL_MARKERS = (
+    "知识库未覆盖",
+    "知识库中没有",
+    "未找到相关",
+    "没有相关资料",
+    "无法根据现有",
+    "现有资料无法",
+    "暂无资料",
+    "不能确定",
+    "无法确定",
+)
+_REFUSAL_REVERSAL_MARKERS = ("但是", "不过", "我认为", "一般来说", "通常可以")
+
+
+def evaluate_expected_response_mode(answer: str, expected_mode: str | None) -> dict[str, object]:
+    """Deterministically score expected clarification/refusal control flow.
+
+    This is deliberately separate from LLM ``answer_correctness``: it provides
+    an auditable no-answer denominator and cannot silently turn a judge/API
+    failure into an incorrect response.  ``answer`` and ``surface_conflict``
+    cases are outside this metric.
+    """
+    mode = str(expected_mode or "answer").strip().lower()
+    text = "".join(str(answer or "").split())
+    if mode not in {"clarify", "refuse"}:
+        return {
+            "applicable": False,
+            "expected_mode": mode,
+            "detected_mode": "other",
+            "correct": None,
+        }
+
+    clarify = any(marker in text for marker in _CLARIFICATION_MARKERS)
+    refuse = any(marker in text for marker in _REFUSAL_MARKERS)
+    reversal = any(marker in text for marker in _REFUSAL_REVERSAL_MARKERS)
+    if clarify:
+        detected = "clarify"
+    elif refuse:
+        detected = "refuse"
+    else:
+        detected = "other"
+    correct = (mode == "clarify" and clarify) or (
+        mode == "refuse" and refuse and not reversal
+    )
+    return {
+        "applicable": True,
+        "expected_mode": mode,
+        "detected_mode": detected,
+        "correct": bool(correct),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Slice aggregation — reduce per-question records into slice-level stats
 # ---------------------------------------------------------------------------
@@ -333,20 +399,40 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
     * ``expected_evidence``                - stable document/element/text locators
     * ``evidence_metrics``                 - evidence recall/precision/MRR/coverage
     * ``judge``                            — {faithfulness, answer_relevancy, completeness,
-                                              context_precision}  (LLM-judged;
+                                              context_precision, answer_correctness}
+                                              (LLM-judged;
       ``context_precision`` is the judge's verdict on chunk relevance,
-      distinct from ``retrieval_score_avg``)
+      distinct from ``retrieval_score_avg``). A ``None`` score means the
+      judge failed for that record; it is excluded from the mean rather
+      than silently counted as 0.
+    * ``cache_hit``                        — bool. Cache hits return in ~0 ms
+      with ~0 tokens, so they are excluded from the performance/cost
+      aggregates and counted separately; quality metrics still include them
+      (the answer content is real, just reused).
     """
     n = len(records)
     if n == 0:
         return {"count": 0}
 
-    latencies = [float(r.get("latency_ms", 0.0) or 0.0) for r in records]
-    usages = [r.get("token_usage") or {} for r in records]
+    fresh = [r for r in records if not r.get("cache_hit")]
+    latencies = [float(r.get("latency_ms", 0.0) or 0.0) for r in fresh]
+    usages = [r.get("token_usage") or {} for r in fresh]
     verifications = [r.get("verification") or {} for r in records]
     verdicts = [v.get("verdict", "none") for v in verifications]
     grounded = [float(v.get("grounded_ratio", 0.0) or 0.0) for v in verifications]
     citations = [float(v.get("citation_coverage", 0.0) or 0.0) for v in verifications]
+    citation_validity = [
+        float(v.get("citation_validity", 0.0) or 0.0) for v in verifications
+    ]
+    citation_correctness = [
+        float(v.get("citation_correctness", 0.0) or 0.0) for v in verifications
+    ]
+    citation_completeness = [
+        float(v.get("citation_completeness", 0.0) or 0.0) for v in verifications
+    ]
+    citation_claim_metrics_measured = sum(
+        "citation_validity" in verification for verification in verifications
+    )
     halu = [len(v.get("hallucination_flags") or []) for v in verifications]
     judge = [r.get("judge") or {} for r in records]
     ir = [r.get("ir_metrics") or {} for r in records]
@@ -365,6 +451,33 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
 
     def _evidence_mean(field: str) -> float:
         return mean(i.get(field, 0.0) for i in evidence_values) if evidence_values else 0.0
+
+    def _judge_mean(field: str) -> float:
+        # None = judge failed for that record; exclude it instead of letting a
+        # transient LLM/API failure masquerade as a 0-score quality signal.
+        values = [j.get(field) for j in judge]
+        scored = [float(v) for v in values if v is not None]
+        return mean(scored) if scored else 0.0
+
+    judged_count = sum(1 for j in judge if j.get("faithfulness") is not None)
+    control_flow = [
+        record.get("response_mode_evaluation") or {}
+        for record in records
+        if (record.get("response_mode_evaluation") or {}).get("applicable")
+    ]
+    correct_control_flow = sum(item.get("correct") is True for item in control_flow)
+    refusal_cases = [item for item in control_flow if item.get("expected_mode") == "refuse"]
+    clarification_cases = [
+        item for item in control_flow if item.get("expected_mode") == "clarify"
+    ]
+    control_flow_topics: dict[str, list[bool]] = {}
+    for record in records:
+        item = record.get("response_mode_evaluation") or {}
+        if not item.get("applicable"):
+            continue
+        topic_id = str(record.get("topic_id") or record.get("id") or "")
+        control_flow_topics.setdefault(topic_id, []).append(item.get("correct") is True)
+    correct_topics = sum(all(results) for results in control_flow_topics.values())
 
     return {
         "count": n,
@@ -393,19 +506,215 @@ def aggregate_slice(records: Sequence[dict]) -> dict:
             "questions_with_evidence": len(evidence_idx),
         },
         "generation": {
-            "faithfulness": mean(j.get("faithfulness", 0.0) for j in judge),
-            "answer_relevancy": mean(j.get("answer_relevancy", 0.0) for j in judge),
-            "completeness": mean(j.get("completeness", 0.0) for j in judge),
-            "context_precision": mean(j.get("context_precision", 0.0) for j in judge),
+            "faithfulness": _judge_mean("faithfulness"),
+            "answer_relevancy": _judge_mean("answer_relevancy"),
+            "completeness": _judge_mean("completeness"),
+            "context_precision": _judge_mean("context_precision"),
+            "answer_correctness": _judge_mean("answer_correctness"),
+            # How many records carry a real judge score. 0 = the judge phase
+            # never ran (or failed everywhere); < count = partial failure.
+            "judged": judged_count,
+            "judge_missing": n - judged_count,
+        },
+        "control_flow": {
+            "no_answer_cases": len(control_flow),
+            "correct_no_answer": correct_control_flow,
+            "no_answer_accuracy": round(
+                correct_control_flow / len(control_flow), 3
+            )
+            if control_flow
+            else 0.0,
+            "refusal_cases": len(refusal_cases),
+            "correct_refusal_rate": round(
+                sum(item.get("correct") is True for item in refusal_cases)
+                / len(refusal_cases),
+                3,
+            )
+            if refusal_cases
+            else 0.0,
+            "clarification_cases": len(clarification_cases),
+            "clarification_accuracy": round(
+                sum(item.get("correct") is True for item in clarification_cases)
+                / len(clarification_cases),
+                3,
+            )
+            if clarification_cases
+            else 0.0,
+            "no_answer_topics": len(control_flow_topics),
+            "topics_all_variants_correct": correct_topics,
+            "topic_pass_rate": round(correct_topics / len(control_flow_topics), 3)
+            if control_flow_topics
+            else 0.0,
         },
         "verification": {
             **verdict_distribution(verdicts),
             "avg_grounded_ratio": mean(grounded),
             "avg_citation_coverage": mean(citations),
+            "avg_citation_validity": mean(citation_validity),
+            "avg_citation_correctness": mean(citation_correctness),
+            "avg_citation_completeness": mean(citation_completeness),
+            "citation_claim_metrics_measured": citation_claim_metrics_measured,
             "avg_hallucination_flags": mean(halu),
         },
-        "performance": latency_stats(latencies),
+        "performance": {
+            **latency_stats(latencies),
+            # Excluded from the latency stats above: cache hits complete in
+            # ~0 ms and would drag p50/p95 toward zero without representing
+            # real pipeline latency.
+            "cache_hits_excluded": n - len(fresh),
+        },
         "cost": token_stats(usages),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Paired bootstrap — is a Baseline -> Candidate delta real or noise?
+# ---------------------------------------------------------------------------
+#
+# The public T2 benchmark (scripts/hf_t2_retrieval_eval.py) already reports
+# paired bootstrap CIs; the 35-question business regression set needs them even
+# more, because at n=33 two questions flipping is ±0.06 on a doc-level metric.
+# The procedure is identical: resample QUESTIONS with replacement, recompute
+# the per-query delta mean, and take the 2.5/97.5 percentiles. Implemented in
+# stdlib (``random``) so this module stays dependency-free.
+
+
+def paired_bootstrap(
+    baseline: Sequence[float | None],
+    candidate: Sequence[float | None],
+    *,
+    samples: int = 2000,
+    seed: int = 42,
+) -> dict:
+    """Paired bootstrap CI for the per-query mean delta (candidate - baseline).
+
+    The two sequences must align by question (same order). Pairs where either
+    side is ``None`` (e.g. a failed judge score) are dropped. Returns the
+    observed delta, a 95% percentile CI, the number of pairs used, and
+    ``significant`` = the CI excludes zero.
+    """
+    if len(baseline) != len(candidate):
+        raise ValueError("paired bootstrap requires aligned sequences")
+    if samples < 1:
+        raise ValueError("paired bootstrap samples must be >= 1")
+    pairs = [
+        (float(b), float(c))
+        for b, c in zip(baseline, candidate, strict=True)
+        if b is not None and c is not None
+    ]
+    if not pairs:
+        return {
+            "baseline_mean": 0.0,
+            "candidate_mean": 0.0,
+            "delta": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "pairs": 0,
+            "wins": 0,
+            "losses": 0,
+            "ties": 0,
+            "samples": samples,
+            "seed": seed,
+            "significant": False,
+        }
+
+    deltas = [candidate_value - baseline_value for baseline_value, candidate_value in pairs]
+    observed = statistics.fmean(deltas)
+    rng = random.Random(seed)
+    n = len(deltas)
+    boot = sorted(
+        statistics.fmean(deltas[rng.randrange(n)] for _ in range(n))
+        for _ in range(samples)
+    )
+    lo = boot[int(0.025 * samples)]
+    hi = boot[min(int(0.975 * samples), samples - 1)]
+    return {
+        "baseline_mean": round(statistics.fmean(value[0] for value in pairs), 4),
+        "candidate_mean": round(statistics.fmean(value[1] for value in pairs), 4),
+        "delta": round(observed, 4),
+        "ci_low": round(lo, 4),
+        "ci_high": round(hi, 4),
+        "pairs": n,
+        "wins": sum(delta > 0 for delta in deltas),
+        "losses": sum(delta < 0 for delta in deltas),
+        "ties": sum(delta == 0 for delta in deltas),
+        "samples": samples,
+        "seed": seed,
+        "significant": (lo > 0.0) or (hi < 0.0),
+    }
+
+
+def cluster_paired_bootstrap(
+    baseline: Sequence[float | None],
+    candidate: Sequence[float | None],
+    cluster_ids: Sequence[str],
+    *,
+    samples: int = 2000,
+    seed: int = 42,
+) -> dict:
+    """Paired bootstrap over independent query families rather than variants.
+
+    Each cluster (normally ``topic_id``) contributes one equal-weighted mean
+    delta, regardless of how many canonical/paraphrase/typo variants it
+    contains.  Resampling these cluster means prevents a topic with many
+    rewrites from pretending to be many independent observations.
+
+    Pairs with a missing value on either side are dropped before grouping.
+    The returned ``pairs`` is the number of usable query variants while
+    ``clusters`` is the effective statistical sample size.
+    """
+    if len(baseline) != len(candidate) or len(baseline) != len(cluster_ids):
+        raise ValueError("cluster paired bootstrap requires aligned sequences")
+    if samples < 1:
+        raise ValueError("paired bootstrap samples must be >= 1")
+
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for baseline_value, candidate_value, cluster_id in zip(
+        baseline,
+        candidate,
+        cluster_ids,
+        strict=True,
+    ):
+        if baseline_value is None or candidate_value is None:
+            continue
+        key = str(cluster_id or "")
+        if not key:
+            raise ValueError("cluster ids must be non-empty")
+        grouped.setdefault(key, []).append(
+            (float(baseline_value), float(candidate_value))
+        )
+
+    if not grouped:
+        empty = paired_bootstrap([], [], samples=samples, seed=seed)
+        return {
+            **empty,
+            "clusters": 0,
+            "resampling_unit": "cluster",
+            "cluster_sizes": {},
+        }
+
+    cluster_baselines = [
+        statistics.fmean(value[0] for value in grouped[cluster_id])
+        for cluster_id in sorted(grouped)
+    ]
+    cluster_candidates = [
+        statistics.fmean(value[1] for value in grouped[cluster_id])
+        for cluster_id in sorted(grouped)
+    ]
+    result = paired_bootstrap(
+        cluster_baselines,
+        cluster_candidates,
+        samples=samples,
+        seed=seed,
+    )
+    return {
+        **result,
+        "pairs": sum(len(values) for values in grouped.values()),
+        "clusters": len(grouped),
+        "resampling_unit": "cluster",
+        "cluster_sizes": {
+            cluster_id: len(grouped[cluster_id]) for cluster_id in sorted(grouped)
+        },
     }
 
 
@@ -427,8 +736,13 @@ THRESHOLDS: dict[str, dict[str, float]] = {
     "answer_relevancy": {"target": 0.80, "min": 0.60},
     "completeness": {"target": 0.75, "min": 0.60},
     "context_precision": {"target": 0.75, "min": 0.55},
+    "answer_correctness": {"target": 0.80, "min": 0.65},
+    "correct_refusal_rate": {"target": 0.90, "min": 0.75},
     "grounded_ratio": {"target": 0.70, "min": 0.50},
     "citation_coverage": {"target": 0.60, "min": 0.40},
+    "citation_validity": {"target": 1.00, "min": 0.95},
+    "citation_correctness": {"target": 0.80, "min": 0.60},
+    "citation_completeness": {"target": 0.60, "min": 0.40},
     "evidence_recall@5": {"target": 0.85, "min": 0.70},
     "evidence_precision@5": {"target": 0.60, "min": 0.40},
     "evidence_text_coverage@5": {"target": 0.80, "min": 0.60},

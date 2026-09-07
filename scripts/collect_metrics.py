@@ -12,14 +12,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import statistics
-import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -199,19 +198,15 @@ def collect_prometheus_metrics(client: httpx.Client) -> dict[str, Any]:
         if line.startswith("http_requests_total"):
             parts = line.split()
             if len(parts) >= 2:
-                try:
+                with contextlib.suppress(ValueError):
                     request_total += float(parts[-1])
-                except ValueError:
-                    pass
 
         # Collect histogram bucket upper bounds for duration
         if "http_request_duration_seconds_bucket" in line:
             parts = line.split()
             if len(parts) >= 2:
-                try:
+                with contextlib.suppress(ValueError):
                     durations.append(float(parts[-1]))
-                except ValueError:
-                    pass
 
     summary["http_requests_total"] = request_total
     summary["raw_metric_count"] = metric_lines
@@ -334,10 +329,10 @@ def render_report(
     gaps: dict[str, Any],
     prometheus: dict[str, Any],
 ) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     print()
     print(DIVIDER)
-    print(f"  Enterprise Knowledge Copilot -- Metrics Report")
+    print("  Enterprise Knowledge Copilot -- Metrics Report")
     print(f"  Generated: {now}")
     print(DIVIDER)
 
@@ -485,7 +480,7 @@ def build_report_data(
 ) -> dict[str, Any]:
     score, recommendations = compute_health_score(rag, eval_dashboard, gaps, prometheus)
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "health_score": score,
         "recommendations": recommendations,
         "rag_traces": rag,

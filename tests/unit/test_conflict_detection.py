@@ -14,10 +14,10 @@ import pytest
 
 from copilot.rag.conflict_detection import (
     ConflictVerdict,
-    build_conflict_warning,
-    detect_answer_conflict,
     _distinct_doc_citations,
     _extract_json,
+    build_conflict_warning,
+    detect_answer_conflict,
 )
 
 # --- citation fixtures ------------------------------------------------------

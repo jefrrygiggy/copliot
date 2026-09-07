@@ -19,7 +19,7 @@ import time
 
 import torch
 from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 EMBED_MODEL_DIR = os.environ.get(
     "EMBED_MODEL_DIR", "/opt/bge-service/models/bge-large-zh-v1.5"
@@ -39,7 +39,7 @@ RERANK_DTYPE = torch.float32
 
 _t0 = time.monotonic()
 print(f"[bge] loading embedding model from {EMBED_MODEL_DIR} (dtype={DTYPE_NAME})...", flush=True)
-from sentence_transformers import SentenceTransformer, CrossEncoder  # noqa: E402
+from sentence_transformers import CrossEncoder, SentenceTransformer  # noqa: E402
 
 try:
     embed_model = SentenceTransformer(

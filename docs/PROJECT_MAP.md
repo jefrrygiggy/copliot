@@ -16,7 +16,7 @@ MCP-style tools.
 | Backend | Python 3.12, FastAPI, async SQLAlchemy, Alembic |
 | Frontend | Vue 3, Vite, TypeScript, Vue Router, Pinia, vue-i18n, Axios |
 | Core stores | MySQL, Redis, RabbitMQ, MinIO, Milvus; in-process BM25 reads MySQL chunks |
-| AI | LangChain/LangGraph; configurable Anthropic/OpenAI-compatible LLM; BGE-compatible embedding/rerank |
+| AI | LangChain/LangGraph; configurable LLM; current remote DashScope embedding/rerank, optional remote/local BGE |
 | Alternate retrieval engines | LangGraph (default), LlamaIndex, multi-agent |
 | Observability | Prometheus, LangSmith (optional), in-memory/Redis RAG traces |
 
@@ -47,7 +47,7 @@ Prometheus `/metrics`.
 | `infrastructure/database/` | SQLAlchemy models, engine/session factory and Alembic schema |
 | `infrastructure/repositories/` | Async persistence operations for the application services |
 | `infrastructure/{redis,rabbitmq,minio,milvus}/` | External persistence/search/message adapters |
-| `infrastructure/langchain/` | LLM provider selection, remote/local BGE embedding and reranking |
+| `infrastructure/langchain/` | LLM and model-provider selection; DashScope current, remote/local BGE optional |
 | `infrastructure/llamaindex/` | LlamaIndex settings, hybrid retriever, rerank postprocessor and query engine |
 | `interfaces/` | Thin FastAPI routers, authentication dependencies and HTTP middleware |
 | `rag/` | LangGraph workflow, retrieval/security/ACL/cache/context/trace and engine adapters |
@@ -90,7 +90,7 @@ department/role ACL editor.
 3. `DocumentParseConsumer`: download -> type-specific cleanup (PDF layout,
    DOCX structure, Markdown CommonMark, or TXT charset/text normalization) ->
    parent 1200 / child 400 with overlap -> database chunks -> `document.embed`.
-4. `EmbeddingConsumer`: use Redis content-hash cache or BGE -> `document.index`.
+4. `EmbeddingConsumer`: use Redis content-hash cache or the configured provider (currently DashScope) -> `document.index`.
 5. `IndexConsumer`: replace document entries in Milvus with ACL metadata; BM25 reads
    the MySQL chunks directly, then the consumer marks the document `INDEXED`.
 6. Any consumer failure rolls back the current transaction and marks `FAILED`.
@@ -142,7 +142,7 @@ department/role ACL editor.
 
 Important `.env` settings: `DATABASE_URL`, `REDIS_URL`, `RABBITMQ_URL`, MinIO and
 Milvus endpoints, `JWT_SECRET_KEY`, LLM provider/model keys,
-remote BGE URLs, `RAG_ENGINE`, `ENABLE_RABBITMQ_CONSUMERS`, LangSmith settings,
+DashScope credentials/model names, optional remote BGE URLs, `RAG_ENGINE`, `ENABLE_RABBITMQ_CONSUMERS`, LangSmith settings,
 and degradation/context thresholds. The LLM provider is selected by configuration.
 
 `uv` owns the Python environment. `npm` owns the frontend. The declared quality

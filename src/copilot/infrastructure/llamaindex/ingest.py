@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -48,6 +49,39 @@ from copilot.infrastructure.llamaindex.vector_stores import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def parent_mean_embeddings(
+    chunks: Sequence[DocumentChunkModel],
+    child_embeddings: dict[str, list[float]],
+) -> dict[str, list[float]]:
+    """Derive normalized parent vectors from each parent's embedded children.
+
+    Keeping this calculation next to the node builders gives the asynchronous
+    consumer, demo seed, and manual reindex command one identical dual-index
+    contract.  Parents without an embedded child remain available to the
+    Elasticsearch lexical leg but are intentionally omitted from Milvus.
+    """
+    groups: dict[str, list[list[float]]] = {}
+    for chunk in chunks:
+        if getattr(chunk, "chunk_type", "child") != "child":
+            continue
+        parent_id = getattr(chunk, "parent_chunk_id", None)
+        vector = child_embeddings.get(str(chunk.id))
+        if not parent_id or not vector:
+            continue
+        groups.setdefault(str(parent_id), []).append(vector)
+
+    result: dict[str, list[float]] = {}
+    for parent_id, vectors in groups.items():
+        dimension = len(vectors[0])
+        mean = [
+            sum(vector[index] for vector in vectors) / len(vectors)
+            for index in range(dimension)
+        ]
+        norm = math.sqrt(sum(component * component for component in mean)) or 1.0
+        result[parent_id] = [component / norm for component in mean]
+    return result
 
 
 def build_text_nodes(
@@ -180,11 +214,9 @@ def build_parent_text_nodes(
 async def ingest_nodes(nodes: list[TextNode]) -> None:
     """Write nodes to the Milvus v2 collection.
 
-    The Milvus collection is created at ``MilvusVectorStore`` construction
-    (synchronous, guarded by ``_collection_initialized``). BM25 retrieval
-    reads its corpus from MySQL, so there is no second store to write
-    here - the chunk rows are already in the DB (written by the parse/embed
-    pipeline before indexing).
+    The Milvus collection is created at ``MilvusVectorStore`` construction.
+    Elasticsearch is written separately from the same nodes by the caller so
+    failures in either required retrieval leg abort the indexing stage.
     """
     if not nodes:
         return

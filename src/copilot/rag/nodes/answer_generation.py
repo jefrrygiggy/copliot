@@ -168,7 +168,16 @@ class AnswerGenerationNode:
                 ]
             )
             answer = extract_text(response)
-        except Exception:
+        except Exception as exc:
+            # Keep the user-facing response stable, but never make evaluation
+            # or operations infer success from that fallback string. The type
+            # and bounded message are carried in metadata and surfaced by the
+            # quant runner's --require-success gate.
+            logger.exception("Answer generation failed")
+            metadata["generation_error"] = {
+                "type": type(exc).__name__,
+                "message": str(exc)[:500],
+            }
             answer = "抱歉，生成回答时出现错误。"
 
         # Security: mask sensitive information in the answer
@@ -238,7 +247,7 @@ class AnswerGenerationNode:
                 user_id=user_id,
             )
 
-        def _log_failure(task: "asyncio.Task[None]") -> None:
+        def _log_failure(task: asyncio.Task[None]) -> None:
             if task.cancelled():
                 return
             exc = task.exception()

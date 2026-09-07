@@ -13,9 +13,9 @@ Input ``judged.json`` format (built by ``quant_judge_run.py``)::
         "temperature": 0.0, "prompt_version": "v1",
         "judged_at": "2026-07-13T..."
       },
-      "fast_faq":    [{"id": "eval-001", "faithfulness": 0.9,
+      "baseline":    [{"id": "eval-001", "faithfulness": 0.9,
                         "reasoning": {"faithfulness": "...", ...}, ...}, ...],
-      "standard":    [...],
+      "candidate":   [...],
       ...
     }
 
@@ -48,6 +48,33 @@ logger = logging.getLogger("quant_judge_merge")
 _NON_STRATEGY_KEYS = {"judge_meta"}
 
 
+def _slice_key(data: dict, path: Path) -> str:
+    return str(data.get("experiment_label") or data.get("strategy") or path.stem)
+
+
+def _slice_paths_by_key(run_dir: Path) -> dict[str, Path]:
+    """Index slice artifacts by experiment label, falling back to strategy."""
+
+    paths: dict[str, Path] = {}
+    for path in sorted(run_dir.glob("*.json")):
+        if path.name == "judged.json":
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "records" not in data or "strategy" not in data:
+            continue
+        key = _slice_key(data, path)
+        if key in paths:
+            raise ValueError(
+                f"duplicate slice key {key!r}: {paths[key]} and {path}; "
+                "set unique experiment_label values"
+            )
+        paths[key] = path
+    return paths
+
+
 def merge(run_dir: Path, judged_path: Path) -> dict:
     """Merge judge scores into each slice JSON; return a per-strategy report."""
     from copilot.application.evaluation.metrics import aggregate_slice
@@ -70,26 +97,35 @@ def merge(run_dir: Path, judged_path: Path) -> dict:
         else:
             logger.warning("unrecognised judge payload for %s", strategy)
 
+    slice_paths = _slice_paths_by_key(run_dir)
     report: dict[str, dict] = {}
-    for strategy, scores in judged_map.items():
-        slice_path = run_dir / f"{strategy}.json"
-        if not slice_path.exists():
-            logger.warning("slice not found for %s: %s", strategy, slice_path)
-            report[strategy] = {"merged": 0, "missing_slice": True}
+    for slice_name, scores in judged_map.items():
+        slice_path = slice_paths.get(slice_name)
+        if slice_path is None:
+            logger.warning("slice not found for %s in %s", slice_name, run_dir)
+            report[slice_name] = {"merged": 0, "missing_slice": True}
             continue
 
         data = json.loads(slice_path.read_text(encoding="utf-8"))
         score_by_id = {s.get("id"): s for s in scores if s.get("id") is not None}
         merged = 0
+
+        def _score(value: object) -> float | None:
+            # None (judge failure) must survive the merge: aggregate_slice
+            # excludes None from means, so a transient failure never lands in
+            # the summary as a fake 0.
+            return None if value is None else float(value)
+
         for record in data.get("records", []):
             s = score_by_id.get(record.get("id"))
             if not s:
                 continue
             record["judge"] = {
-                "faithfulness": float(s.get("faithfulness", 0.0) or 0.0),
-                "answer_relevancy": float(s.get("answer_relevancy", 0.0) or 0.0),
-                "completeness": float(s.get("completeness", 0.0) or 0.0),
-                "context_precision": float(s.get("context_precision", 0.0) or 0.0),
+                "faithfulness": _score(s.get("faithfulness")),
+                "answer_relevancy": _score(s.get("answer_relevancy")),
+                "completeness": _score(s.get("completeness")),
+                "context_precision": _score(s.get("context_precision")),
+                "answer_correctness": _score(s.get("answer_correctness")),
             }
             # Persist the judge's per-dimension reasoning for bad-case debugging.
             # Old judged.json without reasoning is tolerated (key simply absent).
@@ -106,8 +142,8 @@ def merge(run_dir: Path, judged_path: Path) -> dict:
         # Re-aggregate summary now that judge scores are present
         data["summary"] = aggregate_slice(data.get("records", []))
         slice_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        report[strategy] = {"merged": merged, "total": len(data.get("records", []))}
-        logger.info("%s: merged %d/%d judge scores", strategy, merged, len(data.get("records", [])))
+        report[slice_name] = {"merged": merged, "total": len(data.get("records", []))}
+        logger.info("%s: merged %d/%d judge scores", slice_name, merged, len(data.get("records", [])))
 
     return report
 

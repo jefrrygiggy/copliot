@@ -11,7 +11,7 @@ def load_golden_dataset(token: str):
     """Load golden dataset into the evaluation system."""
     dataset_path = "tests/evaluation/datasets/golden_dataset.jsonl"
 
-    with open(dataset_path, "r", encoding="utf-8") as f:
+    with open(dataset_path, encoding="utf-8") as f:
         lines = f.readlines()
 
     base_url = "http://localhost:8001/api/v1"
@@ -47,7 +47,7 @@ def load_golden_dataset(token: str):
                 failed_count += 1
                 print(f"  [{i:02d}] ❌ Error: {e}")
 
-    print(f"\n📊 Load Results:")
+    print("\n📊 Load Results:")
     print(f"   Success: {success_count}")
     print(f"   Failed:  {failed_count}")
     print(f"   Total:   {len(lines)}")

@@ -22,6 +22,7 @@ def test_langgraph_source_preserves_structure_and_complete_content() -> None:
             "page_start": 2,
             "page_end": 2,
             "parser": "layout-parser",
+            "rerank_backend": "dashscope",
         }
     )
 
@@ -33,6 +34,7 @@ def test_langgraph_source_preserves_structure_and_complete_content() -> None:
     assert source["page_start"] == 2
     assert source["page_end"] == 2
     assert source["parser"] == "layout-parser"
+    assert source["rerank_backend"] == "dashscope"
 
 
 def test_evidence_metrics_use_stable_locators_not_chunk_ids() -> None:

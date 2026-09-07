@@ -56,6 +56,7 @@ from copilot.application.evaluation.metrics import (
     aggregate_slice,
     dedupe_doc_keys,
     doc_key_from_filename,
+    evaluate_expected_response_mode,
     keyword_precision,
     keyword_recall,
     mrr_at_k,
@@ -132,8 +133,21 @@ def _valid_user_id(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
-    """Run a single question through the engine and collect all metrics."""
+async def run_one(
+    engine,
+    case: dict,
+    strategy: str,
+    user_id: str,
+    *,
+    question_timeout: float = 600.0,
+    corpus_version: str | None = None,
+) -> dict:
+    """Run a single question through the engine and collect all metrics.
+
+    ``question_timeout`` bounds one engine call so a hung question cannot
+    hold a concurrency slot forever. ``corpus_version`` scopes the answer
+    cache: passing a fresh per-run value guarantees cold-cache misses.
+    """
     question = case["question"]
     session_id = str(uuid4())
     start = time.perf_counter()
@@ -144,16 +158,31 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
     metadata: dict = {}
 
     try:
-        result = await engine.query(
-            question=question,
-            user_id=user_id,
-            session_id=session_id,
-            strategy_name=strategy,
+        result = await asyncio.wait_for(
+            engine.query(
+                question=question,
+                user_id=user_id,
+                session_id=session_id,
+                strategy_name=strategy,
+                corpus_version=corpus_version,
+            ),
+            timeout=question_timeout,
         )
         answer = result.answer or ""
         sources = list(result.sources or [])
         faithfulness = float(result.faithfulness_score or 0.0)
         metadata = dict(result.metadata or {})
+        generation_error = metadata.get("generation_error")
+        if generation_error:
+            if isinstance(generation_error, dict):
+                error_type = generation_error.get("type", "GenerationError")
+                error_message = generation_error.get("message", "")
+                error = f"{error_type}: {error_message}".rstrip()
+            else:
+                error = f"GenerationError: {generation_error}"
+    except TimeoutError:
+        error = f"TimeoutError: exceeded {question_timeout:.0f}s"
+        logger.warning("query timed out for %s after %.0fs", case.get("id"), question_timeout)
     except Exception as exc:  # noqa: BLE001 — surface per-question, don't abort the slice
         error = f"{type(exc).__name__}: {exc}"
         logger.warning("query failed for %s: %s", case.get("id"), error)
@@ -183,14 +212,24 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
         "mrr_at_5": round(evidence_mrr_at_k(sources, expected_evidence, 5), 3),
         "text_coverage_at_5": round(evidence_text_coverage_at_k(sources, expected_evidence, 5), 3),
     }
+    expected_response_mode = case.get("expected_response_mode", "answer")
+    response_mode_evaluation = evaluate_expected_response_mode(
+        answer, expected_response_mode
+    )
 
     return {
         "id": case.get("id"),
+        "topic_id": case.get("topic_id") or case.get("id"),
+        "query_variant": case.get("query_variant", "canonical"),
         "category": case.get("category"),
         "document_type": case.get("document_type", "md"),
         "difficulty": case.get("difficulty"),
         "question": question,
         "ground_truth": case.get("ground_truth", ""),
+        "expected_answerability": case.get("expected_answerability"),
+        "expected_response_mode": expected_response_mode,
+        "response_mode_evaluation": response_mode_evaluation,
+        "actual_intent": metadata.get("intent"),
         "answer": answer,
         "sources": sources,
         "faithfulness_score": faithfulness,
@@ -205,6 +244,13 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
             "grounded_ratio": verification.get("grounded_ratio", 0.0),
             "hallucination_flags": verification.get("hallucination_flags", []),
             "citation_coverage": verification.get("citation_coverage", 0.0),
+            "citation_validity": verification.get("citation_validity", 0.0),
+            "citation_correctness": verification.get("citation_correctness", 0.0),
+            "citation_completeness": verification.get("citation_completeness", 0.0),
+            "invalid_citations": verification.get("invalid_citations", []),
+            "unsupported_cited_sentences": verification.get(
+                "unsupported_cited_sentences", []
+            ),
         },
         "expected_documents": expected_documents,
         "expected_evidence": expected_evidence,
@@ -213,6 +259,13 @@ async def run_one(engine, case: dict, strategy: str, user_id: str) -> dict:
         "keyword_recall": keyword_recall(answer, expected_keywords),
         "keyword_precision": keyword_precision(sources, expected_keywords),
         "retrieval_score_avg": retrieval_score_avg(sources),
+        "rerank_backends": sorted(
+            {
+                str(source.get("rerank_backend", "unknown"))
+                for source in sources
+                if source.get("rerank_backend")
+            }
+        ),
         "rag_strategy": metadata.get("rag_strategy", strategy),
         "cache_hit": bool(metadata.get("cache_hit", False)),
         "error": error,
@@ -241,13 +294,22 @@ def _mock_record(case: dict, strategy: str) -> dict:
         "mrr_at_5": round(evidence_mrr_at_k(sources, expected_evidence, 5), 3),
         "text_coverage_at_5": round(evidence_text_coverage_at_k(sources, expected_evidence, 5), 3),
     }
+    expected_response_mode = case.get("expected_response_mode", "answer")
     return {
         "id": case.get("id"),
+        "topic_id": case.get("topic_id") or case.get("id"),
+        "query_variant": case.get("query_variant", "canonical"),
         "category": case.get("category"),
         "document_type": case.get("document_type", "md"),
         "difficulty": case.get("difficulty"),
         "question": case["question"],
         "ground_truth": truth,
+        "expected_answerability": case.get("expected_answerability"),
+        "expected_response_mode": expected_response_mode,
+        "response_mode_evaluation": evaluate_expected_response_mode(
+            truth, expected_response_mode
+        ),
+        "actual_intent": "mock",
         "answer": truth,
         "sources": sources,
         "faithfulness_score": 0.9,
@@ -258,6 +320,9 @@ def _mock_record(case: dict, strategy: str) -> dict:
             "grounded_ratio": 0.9,
             "hallucination_flags": [],
             "citation_coverage": 0.8,
+            "citation_validity": 1.0,
+            "citation_correctness": 1.0,
+            "citation_completeness": 0.8,
         },
         "expected_documents": expected_documents,
         "expected_evidence": expected_evidence,
@@ -314,6 +379,8 @@ def _experiment_metadata(
     strategy: str,
     cases: list[dict] | None = None,
     dataset_path: Path = GOLDEN_DATASET,
+    *,
+    corpus_version_override: str | None = None,
 ) -> dict[str, object]:
     """Stamp the slice with the config + models that produced it.
 
@@ -343,10 +410,11 @@ def _experiment_metadata(
     strategy_config = STRATEGY_MAP[strategy]
     provider = (settings.LLM_PROVIDER or "anthropic").lower()
     llm_model = settings.ANTHROPIC_MODEL if provider == "anthropic" else settings.OPENAI_MODEL
+    git = _git_provenance()
 
     return {
-        "git_sha": _git_provenance()["sha"],
-        "git_dirty": _git_provenance()["dirty"],
+        "git_sha": git["sha"],
+        "git_dirty": git["dirty"],
         "ran_at": datetime.now(UTC).isoformat(),
         "dataset": {
             "path": dataset_path.as_posix(),
@@ -361,6 +429,9 @@ def _experiment_metadata(
             "rag_engine": "langgraph",
             "configured_rag_engine": settings.RAG_ENGINE,
             "rag_corpus_version": settings.RAG_CORPUS_VERSION,
+            # Set on --cold runs: a throwaway per-run scope that guarantees
+            # answer-cache misses without touching the shared prod namespace.
+            "cache_corpus_version_override": corpus_version_override,
             "hybrid_retrieval_enabled": settings.HYBRID_RETRIEVAL_ENABLED,
             "rrf_k": rrf_k,
             "similarity_top_k": strategy_config.top_k_retrieval,
@@ -401,6 +472,12 @@ async def run_slice(
     user_id: str,
     dry_run: bool,
     dataset_path: Path = GOLDEN_DATASET,
+    *,
+    engine=None,
+    question_timeout: float = 600.0,
+    corpus_version: str | None = None,
+    experiment_label: str | None = None,
+    cache_policy: str = "default",
 ) -> dict:
     cases = load_dataset(categories, dataset_path)
     if not cases:
@@ -411,21 +488,47 @@ async def run_slice(
     else:
         # Force the LangGraph engine: the multi_agent engine does not accept
         # ``strategy_name`` and is a different routing path. These three
-        # profiles belong to the LangGraph orchestrator.
-        from copilot.rag.engines.langgraph_engine import LangGraphRAGEngine
+        # profiles belong to the LangGraph orchestrator. The caller may pass a
+        # shared, already-prepared engine so --all-strategies pays the
+        # compile/warmup cost once instead of per slice.
+        if engine is None:
+            from copilot.rag.engines.langgraph_engine import LangGraphRAGEngine
 
-        engine = LangGraphRAGEngine()
-        await engine.prepare()
+            engine = LangGraphRAGEngine()
+            await engine.prepare()
         sem = asyncio.Semaphore(max(1, concurrency))
 
         async def _bounded(c: dict) -> dict:
             async with sem:
-                return await run_one(engine, c, strategy, user_id)
+                return await run_one(
+                    engine,
+                    c,
+                    strategy,
+                    user_id,
+                    question_timeout=question_timeout,
+                    corpus_version=corpus_version,
+                )
 
         records = await asyncio.gather(*[_bounded(c) for c in cases])
 
     summary = aggregate_slice(records)
+    label = experiment_label or strategy
+    experiment = _experiment_metadata(
+        strategy, cases, dataset_path, corpus_version_override=corpus_version
+    )
+    experiment["label"] = label
+    experiment["cache"] = {
+        "policy": cache_policy,
+        "answer_cache_scope": corpus_version,
+        "hits": sum(bool(record.get("cache_hit")) for record in records),
+        "misses": sum(not bool(record.get("cache_hit")) for record in records),
+    }
+    experiment["execution"] = {
+        "concurrency": max(1, concurrency),
+        "question_timeout_seconds": question_timeout,
+    }
     return {
+        "experiment_label": label,
         "strategy": strategy,
         "categories": categories or "all",
         "user_id": user_id,
@@ -435,7 +538,7 @@ async def run_slice(
         # Provenance: which code + config + models produced this slice. A slice
         # is only comparable across runs if this is known (P1-4). The judge model
         # is recorded separately into judge_meta by quant_judge_run.py.
-        "experiment": _experiment_metadata(strategy, cases, dataset_path),
+        "experiment": experiment,
     }
 
 
@@ -462,7 +565,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="JSONL dataset path; use chunking_dataset.jsonl for evidence-level regression.",
     )
     p.add_argument("--concurrency", type=int, default=4, help="Per-strategy async concurrency.")
+    p.add_argument(
+        "--question-timeout",
+        type=float,
+        default=600.0,
+        help="Max seconds for one engine query before the question is recorded as timed out.",
+    )
+    p.add_argument(
+        "--cold",
+        action="store_true",
+        help="Guarantee cold answer cache by scoping every query to a fresh per-run corpus_version.",
+    )
+    p.add_argument(
+        "--require-cold",
+        action="store_true",
+        help="Fail the run if any record came back with cache_hit=true.",
+    )
+    p.add_argument(
+        "--require-success",
+        action="store_true",
+        help="Write the artifact, then fail if any query timed out or hit a generation error.",
+    )
+    p.add_argument(
+        "--require-rerank-backend",
+        help="Write the artifact, then fail if any retrieval result used a different runtime backend.",
+    )
     p.add_argument("--out", help="Output JSON path (default: runs/<strategy>.json).")
+    p.add_argument(
+        "--experiment-label",
+        help="Stable Baseline/Candidate identity stored in the slice. Supports "
+        "{strategy} with --all-strategies and defaults to the strategy name.",
+    )
     p.add_argument(
         "--user-id",
         type=_valid_user_id,
@@ -472,6 +605,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Skip the engine; emit mock records.")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
+
+
+def cache_hit_ids(records: list[dict]) -> list[str]:
+    """Ids of records served from the answer cache (for --require-cold)."""
+    return [str(r.get("id")) for r in records if r.get("cache_hit")]
 
 
 async def _async_main(args: argparse.Namespace) -> list[tuple[str, dict]]:
@@ -488,8 +626,30 @@ async def _async_main(args: argparse.Namespace) -> list[tuple[str, dict]]:
         user_id = args.user_id or (await resolve_eval_user(args.username))
     logger.info("eval user_id=%s", user_id)
 
+    # One shared, prepared engine across strategies: graph compile + jieba +
+    # tokenizer + Milvus warmup are paid once per run, not once per slice.
+    engine = None
+    corpus_version: str | None = None
+    if not args.dry_run:
+        from copilot.rag.engines.langgraph_engine import LangGraphRAGEngine
+
+        engine = LangGraphRAGEngine()
+        await engine.prepare()
+        if args.cold or args.require_cold:
+            corpus_version = f"quant-eval-{uuid4().hex}"
+            logger.info("cold-cache run: corpus_version=%s", corpus_version)
+
     outputs: list[tuple[str, dict]] = []
+    labels: set[str] = set()
     for strategy in strategies:
+        label = (
+            args.experiment_label.format(strategy=strategy)
+            if args.experiment_label
+            else strategy
+        )
+        if label in labels:
+            raise SystemExit(f"error: duplicate experiment label: {label}")
+        labels.add(label)
         logger.info("running slice strategy=%s categories=%s dry_run=%s", strategy, categories, args.dry_run)
         result = await run_slice(
             strategy=strategy,
@@ -498,12 +658,54 @@ async def _async_main(args: argparse.Namespace) -> list[tuple[str, dict]]:
             user_id=user_id,
             dry_run=args.dry_run,
             dataset_path=args.dataset,
+            engine=engine,
+            question_timeout=args.question_timeout,
+            corpus_version=corpus_version,
+            experiment_label=label,
+            cache_policy=(
+                "require_cold"
+                if args.require_cold
+                else "cold"
+                if args.cold
+                else "default"
+            ),
         )
+        result["experiment"]["quality_gates"] = {
+            "require_cold": bool(args.require_cold),
+            "require_success": bool(args.require_success),
+            "require_rerank_backend": args.require_rerank_backend,
+        }
+        hits = cache_hit_ids(result["records"])
+        if hits:
+            logger.warning("cache hits in slice %s: %s", strategy, ", ".join(hits))
+            if args.require_cold:
+                raise SystemExit(
+                    f"error: --require-cold violated in slice {strategy}: "
+                    f"cache_hit=true for {', '.join(hits)}"
+                )
         out_spec = args.out or f"runs/{strategy}.json"
         # Allow {strategy} placeholder so --all-strategies writes one file each
         out_path = Path(out_spec.format(strategy=strategy))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        failed_ids = [str(record.get("id")) for record in result["records"] if record.get("error")]
+        if args.require_success and failed_ids:
+            raise SystemExit(
+                f"error: --require-success violated in slice {strategy}: "
+                f"{len(failed_ids)} failed queries ({', '.join(failed_ids)})"
+            )
+        if args.require_rerank_backend:
+            degraded = [
+                str(record.get("id"))
+                for record in result["records"]
+                if record.get("sources")
+                and record.get("rerank_backends") != [args.require_rerank_backend]
+            ]
+            if degraded:
+                raise SystemExit(
+                    f"error: --require-rerank-backend={args.require_rerank_backend} "
+                    f"violated in slice {strategy}: {', '.join(degraded)}"
+                )
         s = result["summary"]
         logger.info(
             "slice %s → %s  (count=%d, recall=%.2f, faith=%.2f, p95=%.0fms, total_tokens=%d)",

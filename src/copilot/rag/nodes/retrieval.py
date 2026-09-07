@@ -154,6 +154,7 @@ class RetrievalNode:
         metadata = dict(state.get("metadata", {}))
         retrieval_top_k = max(1, int(metadata.get("top_k", 20)))
         rerank_top_k = max(1, int(metadata.get("top_k_rerank", 8)))
+        use_rerank = bool(metadata.get("use_rerank", True))
         max_chunks_per_document = max(
             1, min(2, int(metadata.get("max_chunks_per_document", 2)))
         )
@@ -200,7 +201,7 @@ class RetrievalNode:
         #    a score-sort would be wrong because the fused scores are already
         #    comparable RRF ranks - but the reranker cross-encoder is still the
         #    authoritative signal when available).
-        if all_docs:
+        if all_docs and use_rerank:
             # Ask the reranker for a wider ranked candidate window so the
             # diversity pass can backfill slots dropped by the per-document
             # quota without another retrieval/rerank round trip.
@@ -218,6 +219,13 @@ class RetrievalNode:
                 logger.warning("Reranker unavailable, using unranked results: %s", e)
                 degradation_events_total.labels(component="reranker").inc()
                 reranked = all_docs[:candidate_top_k]
+        elif all_docs:
+            reranked = all_docs[: min(
+                len(all_docs),
+                max(rerank_top_k * 2, rerank_top_k + 4),
+            )]
+            for document in reranked:
+                document.setdefault("rerank_backend", "disabled")
         else:
             reranked = []
         # Child chunks win retrieval precision. Expand parents only after

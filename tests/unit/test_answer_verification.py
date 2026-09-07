@@ -109,6 +109,63 @@ class TestVerifyAnswerWarn:
         )
         assert result.citation_coverage == 0.0
 
+    def test_invalid_marker_is_measured_and_warned(self) -> None:
+        result = verify_answer(
+            "RAG combines retrieval and generation [9].",
+            GOOD_DOCS,
+            citations=[{"index": 1}],
+        )
+
+        assert result.citation_coverage == 1.0
+        assert result.citation_validity == 0.0
+        assert result.citation_correctness == 0.0
+        assert result.citation_completeness == 0.0
+        assert result.invalid_citations == [9]
+        assert result.verdict == "warn"
+
+    def test_citation_must_support_the_specific_claim(self) -> None:
+        docs = [
+            {"id": "rag", "content": "RAG combines retrieval and generation."},
+            {"id": "leave", "content": "Employees receive ten days of annual leave."},
+        ]
+        result = verify_answer(
+            "RAG combines retrieval and generation [2].",
+            docs,
+            citations=[
+                {"index": 1, "chunk_id": "rag"},
+                {"index": 2, "chunk_id": "leave"},
+            ],
+        )
+
+        assert result.citation_validity == 1.0
+        assert result.citation_correctness == 0.0
+        assert result.unsupported_cited_sentences
+
+    def test_supported_citation_has_all_claim_metrics(self) -> None:
+        docs = [{"id": "rag", "content": "RAG combines retrieval and generation."}]
+        result = verify_answer(
+            "RAG combines retrieval and generation [1].",
+            docs,
+            citations=[{"index": 1, "chunk_id": "rag"}],
+        )
+
+        assert result.citation_coverage == 1.0
+        assert result.citation_validity == 1.0
+        assert result.citation_correctness == 1.0
+        assert result.citation_completeness == 1.0
+
+    def test_stale_chunk_identifier_does_not_fall_back_by_position(self) -> None:
+        docs = [{"id": "current-chunk", "content": "RAG combines retrieval and generation."}]
+        result = verify_answer(
+            "RAG combines retrieval and generation [1].",
+            docs,
+            citations=[{"index": 1, "chunk_id": "deleted-chunk"}],
+        )
+
+        assert result.citation_validity == 0.0
+        assert result.citation_correctness == 0.0
+        assert result.invalid_citations == [1]
+
 
 class TestAnswerVerificationNode:
     @pytest.mark.asyncio

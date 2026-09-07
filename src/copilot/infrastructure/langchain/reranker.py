@@ -85,33 +85,52 @@ async def _rerank_dashscope(
     OpenAI-compatible base used for embeddings. Same ACL-field preserve contract
     as the BGE remote path - only the score is overridden.
 
+    Transient transport-level failures (DNS ``getaddrinfo`` flaps, connection
+    resets) are retried up to 3 attempts with linear backoff before falling
+    back. HTTP status errors (4xx/5xx) are NOT retried - they are deterministic
+    API failures, not network noise. Backend attribution stays honest: if every
+    attempt fails, ``rerank_documents`` marks the result ``rrf_fallback``.
+
     .. note:: The request/response shape is the documented DashScope rerank
        standard (shared by ``gte-rerank``). ``qwen3-rerank`` is expected to share
        it via a model-name swap; the first call verifies - a 400 means the path
        or body needs adjusting.
     """
+    import asyncio
+
     import httpx
 
     contents = [d.get("content", "") for d in documents]
-    async with httpx.AsyncClient(
-        base_url=settings.DASHSCOPE_RERANK_BASE_URL.rstrip("/"),
-        timeout=30.0,
-        trust_env=False,
-    ) as client:
-        resp = await client.post(
-            "/api/v1/services/rerank/text-rerank/text-rerank",
-            headers={
-                "Authorization": f"Bearer {settings.DASHSCOPE_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": settings.DASHSCOPE_RERANK_MODEL,
-                "input": {"query": query, "documents": contents},
-                "parameters": {"return_documents": False, "top_n": top_k},
-            },
-        )
-        resp.raise_for_status()
-        results = resp.json()["output"]["results"]
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with httpx.AsyncClient(
+                base_url=settings.DASHSCOPE_RERANK_BASE_URL.rstrip("/"),
+                timeout=30.0,
+                trust_env=False,
+            ) as client:
+                resp = await client.post(
+                    "/api/v1/services/rerank/text-rerank/text-rerank",
+                    headers={
+                        "Authorization": f"Bearer {settings.DASHSCOPE_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": settings.DASHSCOPE_RERANK_MODEL,
+                        "input": {"query": query, "documents": contents},
+                        "parameters": {"return_documents": False, "top_n": top_k},
+                    },
+                )
+                resp.raise_for_status()
+                results = resp.json()["output"]["results"]
+            break
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            # TransportError covers DNS/connect/read timeouts - retryable.
+            # HTTPStatusError from raise_for_status is re-raised only on the
+            # final attempt; a 4xx would fail identically on retry.
+            if isinstance(exc, httpx.HTTPStatusError) or attempt == max_attempts:
+                raise
+            await asyncio.sleep(1.0 * attempt)
     # ``relevance_score`` is DashScope's field name (BGE uses ``score``).
     return [
         {**documents[item["index"]], "score": item["relevance_score"]}
@@ -172,6 +191,8 @@ async def rerank_documents(
     start_time = time.monotonic()
     provider = settings.RERANK_PROVIDER
 
+    remote_failed = False
+
     # Level 1: configured remote reranker.
     if provider == "dashscope" or (
         provider == "bge" and settings.RERANK_SERVICE_URL
@@ -182,8 +203,10 @@ async def rerank_documents(
             else:
                 result = await _rerank_remote(query, documents, top_k)
             rerank_latency_seconds.observe(time.monotonic() - start_time)
-            return result
+            backend = "dashscope" if provider == "dashscope" else "bge_remote"
+            return [{**document, "rerank_backend": backend} for document in result]
         except Exception as exc:
+            remote_failed = True
             log.warning("Remote reranker failed; degrading to local CrossEncoder: %s", exc)
 
     # Level 2: local BGE CrossEncoder. It runs off the event loop inside
@@ -191,7 +214,8 @@ async def rerank_documents(
     try:
         result = await _rerank_local(query, documents, top_k)
         rerank_latency_seconds.observe(time.monotonic() - start_time)
-        return result
+        backend = "bge_local_fallback" if remote_failed else "bge_local"
+        return [{**document, "rerank_backend": backend} for document in result]
     except Exception as exc:
         # Level 3: preserve the RRF order. Never sort by raw cosine/BM25 scores:
         # those score spaces are not comparable.
@@ -200,4 +224,7 @@ async def rerank_documents(
             exc,
         )
         rerank_latency_seconds.observe(time.monotonic() - start_time)
-        return documents[:top_k]
+        return [
+            {**document, "rerank_backend": "rrf_fallback"}
+            for document in documents[:top_k]
+        ]

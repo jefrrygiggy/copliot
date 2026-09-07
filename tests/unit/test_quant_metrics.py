@@ -7,8 +7,10 @@ import pytest
 from copilot.application.evaluation.metrics import (
     THRESHOLDS,
     aggregate_slice,
+    cluster_paired_bootstrap,
     dedupe_doc_keys,
     doc_key_from_filename,
+    evaluate_expected_response_mode,
     gate,
     keyword_precision,
     keyword_recall,
@@ -16,6 +18,7 @@ from copilot.application.evaluation.metrics import (
     mean,
     mrr_at_k,
     ndcg_at_k,
+    paired_bootstrap,
     percentile,
     precision_at_k,
     recall_at_k,
@@ -368,6 +371,30 @@ class TestMean:
         assert mean([1, 1, 1, 1, 3]) == 1.4  # 7/5 = 1.4
 
 
+class TestClusterPairedBootstrap:
+    def test_equal_weights_topics_not_query_variants(self):
+        # topic-a has three rewrites with +1 delta; topic-b has one query with
+        # -1. Query-level mean would be +0.5, while equal-weighted topic mean
+        # is correctly 0.0.
+        result = cluster_paired_bootstrap(
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+            ["topic-a", "topic-a", "topic-a", "topic-b"],
+            samples=200,
+            seed=7,
+        )
+
+        assert result["pairs"] == 4
+        assert result["clusters"] == 2
+        assert result["delta"] == 0.0
+        assert result["cluster_sizes"] == {"topic-a": 3, "topic-b": 1}
+        assert result["resampling_unit"] == "cluster"
+
+    def test_requires_aligned_cluster_ids(self):
+        with pytest.raises(ValueError, match="aligned"):
+            cluster_paired_bootstrap([0.0], [1.0], [], samples=10)
+
+
 # ---------------------------------------------------------------------------
 # Slice aggregation
 # ---------------------------------------------------------------------------
@@ -392,6 +419,7 @@ class TestAggregateSlice:
                 "answer_relevancy": 0.85,
                 "completeness": 0.8,
                 "context_precision": 0.88,
+                "answer_correctness": 0.82,
             },
         }
         base.update(overrides)
@@ -408,10 +436,40 @@ class TestAggregateSlice:
         assert "context_precision" not in summary["retrieval"]
         assert summary["generation"]["faithfulness"] == 0.9
         assert summary["generation"]["context_precision"] == 0.88
+        assert summary["generation"]["answer_correctness"] == 0.82
         assert summary["verification"]["pass"] == 2
         assert summary["verification"]["pass_rate"] == 1.0
         assert summary["performance"]["mean_ms"] == 150.0
         assert summary["cost"]["total"] == 140
+
+    def test_control_flow_rates_keep_refusal_and_clarification_separate(self):
+        records = [
+            {
+                "id": "r1",
+                "topic_id": "t1",
+                "response_mode_evaluation": evaluate_expected_response_mode(
+                    "知识库未覆盖该问题，无法根据现有资料回答。", "refuse"
+                ),
+            },
+            {
+                "id": "r2",
+                "topic_id": "t2",
+                "response_mode_evaluation": evaluate_expected_response_mode(
+                    "这个问题的答案是42。", "refuse"
+                ),
+            },
+            {
+                "id": "c1",
+                "topic_id": "t3",
+                "response_mode_evaluation": evaluate_expected_response_mode(
+                    "请明确具体制度和适用对象。", "clarify"
+                ),
+            },
+        ]
+        control = aggregate_slice(records)["control_flow"]
+        assert control["correct_refusal_rate"] == 0.5
+        assert control["clarification_accuracy"] == 1.0
+        assert control["no_answer_accuracy"] == pytest.approx(2 / 3, abs=0.001)
 
     def test_legacy_context_precision_field_falls_back(self):
         # Slices produced before the rename stored the raw-score mean under
@@ -455,6 +513,134 @@ class TestAggregateSlice:
         summary = aggregate_slice(records)
         assert summary["verification"]["fail"] == 1
         assert summary["verification"]["avg_hallucination_flags"] == 2.0
+
+
+class TestExpectedResponseMode:
+    def test_refusal_with_reversal_is_not_counted_as_correct(self):
+        result = evaluate_expected_response_mode(
+            "知识库未覆盖，不过我认为通常可以带宠物。", "refuse"
+        )
+        assert result["correct"] is False
+
+    def test_answer_case_is_outside_control_flow_denominator(self):
+        result = evaluate_expected_response_mode("正常答案", "answer")
+        assert result["applicable"] is False
+        assert result["correct"] is None
+
+
+class TestAggregateSliceCacheHits:
+    """Cache hits return in ~0ms / ~0 tokens: they must not pollute latency or
+    cost aggregates, but their answers still count toward quality metrics."""
+
+    def test_cache_hits_excluded_from_performance_and_cost(self):
+        records = [
+            {
+                "latency_ms": 10000.0,
+                "token_usage": {"prompt": 400, "completion": 100, "total": 500},
+                "keyword_recall": 0.8,
+                "cache_hit": False,
+            },
+            {
+                "latency_ms": 3.0,
+                "token_usage": {"prompt": 0, "completion": 0, "total": 0},
+                "keyword_recall": 1.0,
+                "cache_hit": True,
+            },
+        ]
+        summary = aggregate_slice(records)
+        perf = summary["performance"]
+        assert perf["count"] == 1  # only the fresh record
+        assert perf["mean_ms"] == 10000.0  # not dragged toward ~0
+        assert perf["cache_hits_excluded"] == 1
+        assert summary["cost"]["total"] == 500
+        # Quality metrics still include the cached record's answer.
+        assert summary["retrieval"]["keyword_recall"] == pytest.approx(0.9)
+
+    def test_no_cache_hits_means_zero_excluded(self):
+        summary = aggregate_slice([{"latency_ms": 100.0}])
+        assert summary["performance"]["cache_hits_excluded"] == 0
+        assert summary["performance"]["count"] == 1
+
+
+class TestAggregateSliceJudgeNone:
+    """A failed judge score is None, not 0.0: excluded from the mean so a
+    transient LLM failure never masquerades as a quality signal."""
+
+    def test_none_judge_scores_excluded_from_mean(self):
+        records = [
+            {"judge": {"faithfulness": 0.8, "answer_relevancy": 0.9,
+                       "completeness": 0.7, "context_precision": 0.6}},
+            {"judge": {"faithfulness": None, "answer_relevancy": None,
+                       "completeness": None, "context_precision": None}},
+        ]
+        summary = aggregate_slice(records)
+        gen = summary["generation"]
+        assert gen["faithfulness"] == 0.8  # not 0.4
+        assert gen["judged"] == 1
+        assert gen["judge_missing"] == 1
+
+    def test_unjudged_slice_reports_zero_judged(self):
+        summary = aggregate_slice([{"latency_ms": 10.0}])
+        assert summary["generation"]["judged"] == 0
+        assert summary["generation"]["judge_missing"] == 1
+        assert summary["generation"]["faithfulness"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Paired bootstrap
+# ---------------------------------------------------------------------------
+
+
+class TestPairedBootstrap:
+    def test_identical_series_zero_delta(self):
+        values = [0.5, 0.7, 0.9, 1.0, 0.3]
+        result = paired_bootstrap(values, values)
+        assert result["delta"] == 0.0
+        assert result["ci_low"] == 0.0
+        assert result["ci_high"] == 0.0
+        assert result["pairs"] == 5
+        assert result["significant"] is False
+
+    def test_constant_improvement_is_significant(self):
+        baseline = [0.5, 0.6, 0.4, 0.7, 0.5]
+        candidate = [v + 0.2 for v in baseline]
+        result = paired_bootstrap(baseline, candidate)
+        assert result["delta"] == pytest.approx(0.2)
+        assert result["ci_low"] > 0.0
+        assert result["significant"] is True
+
+    def test_noisy_delta_within_ci(self):
+        # Deltas of mixed sign -> CI spans zero -> not significant.
+        baseline = [0.5, 0.8, 0.3, 0.9, 0.4, 0.6]
+        candidate = [0.6, 0.6, 0.5, 0.7, 0.5, 0.5]
+        result = paired_bootstrap(baseline, candidate)
+        assert result["ci_low"] <= 0.0 <= result["ci_high"]
+        assert result["significant"] is False
+
+    def test_none_pairs_dropped(self):
+        baseline = [0.5, None, 0.4]
+        candidate = [0.7, 0.9, None]
+        result = paired_bootstrap(baseline, candidate)
+        assert result["pairs"] == 1
+        assert result["delta"] == pytest.approx(0.2)
+
+    def test_all_none_returns_zero_pairs(self):
+        result = paired_bootstrap([None, None], [None, None])
+        assert result["pairs"] == 0
+        assert result["significant"] is False
+
+    def test_misaligned_lengths_raise(self):
+        with pytest.raises(ValueError, match="aligned"):
+            paired_bootstrap([0.1], [0.1, 0.2])
+
+    def test_non_positive_sample_count_raises(self):
+        with pytest.raises(ValueError, match=">= 1"):
+            paired_bootstrap([0.1], [0.2], samples=0)
+
+    def test_deterministic_with_seed(self):
+        baseline = [0.5, 0.8, 0.3, 0.9]
+        candidate = [0.6, 0.7, 0.5, 0.85]
+        assert paired_bootstrap(baseline, candidate) == paired_bootstrap(baseline, candidate)
 
 
 # ---------------------------------------------------------------------------

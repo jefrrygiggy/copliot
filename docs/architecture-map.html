@@ -1,0 +1,1273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Enterprise Knowledge Copilot · 架构全景图</title>
+<style>
+  :root{
+    --bg:#0a0e1a; --panel:#10152a; --panel2:#0d1226; --line:#232b45;
+    --txt:#dbe4f5; --dim:#7c8bb0; --faint:#4a5878;
+    --auth:#22d3ee; --document:#a78bfa; --chat:#34d399;
+    --evaluation:#fbbf24; --gap:#fb7185; --governance:#94a3b8;
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  html,body{height:100%;}
+  body{
+    background:
+      radial-gradient(1100px 500px at 85% -10%, rgba(129,140,248,.14), transparent 60%),
+      radial-gradient(900px 500px at -10% 110%, rgba(34,211,238,.10), transparent 60%),
+      var(--bg);
+    color:var(--txt);
+    font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    overflow:hidden;
+  }
+  /* ---------- header ---------- */
+  header{
+    display:flex; align-items:center; gap:18px;
+    padding:14px 24px 12px; border-bottom:1px solid var(--line);
+    background:rgba(13,18,38,.75); backdrop-filter:blur(8px);
+    position:relative; z-index:20;
+  }
+  .logo{
+    width:38px;height:38px;border-radius:11px;flex:none;
+    background:linear-gradient(135deg,#22d3ee,#818cf8 60%,#fb7185);
+    display:flex;align-items:center;justify-content:center;
+    font-size:19px; box-shadow:0 4px 18px rgba(129,140,248,.35);
+  }
+  h1{
+    font-size:19px; font-weight:700; letter-spacing:.5px;
+    background:linear-gradient(90deg,#e6f4ff,#a5b4fc 70%,#fda4af);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+  }
+  .sub{font-size:12px; color:var(--dim); margin-top:2px;}
+  .stats{margin-left:auto; display:flex; gap:10px;}
+  .stat{
+    background:var(--panel); border:1px solid var(--line); border-radius:10px;
+    padding:6px 14px; text-align:center; min-width:74px;
+  }
+  .stat b{display:block; font-size:17px; color:#fff;}
+  .stat span{font-size:11px; color:var(--dim);}
+  /* ---------- toolbar ---------- */
+  #toolbar{
+    display:flex; align-items:center; gap:10px;
+    padding:10px 24px; position:relative; z-index:15; flex-wrap:wrap;
+  }
+  .tabs{display:flex; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:4px; gap:4px;}
+  .tab{
+    border:none; background:transparent; color:var(--dim); cursor:pointer;
+    font-size:13px; font-weight:600; padding:8px 18px; border-radius:9px;
+    transition:all .2s;
+  }
+  .tab.active{background:linear-gradient(135deg,rgba(34,211,238,.18),rgba(129,140,248,.18)); color:#fff; box-shadow:inset 0 0 0 1px rgba(129,140,248,.4);}
+  .pill{
+    border:1px solid var(--line); background:var(--panel); color:var(--dim);
+    font-size:12.5px; padding:7px 14px; border-radius:999px; cursor:pointer; transition:all .18s;
+  }
+  .pill:hover{border-color:#3b4a75; color:var(--txt);}
+  .pill.active{background:rgba(129,140,248,.16); border-color:#818cf8; color:#cdd5ff;}
+  .pill.play{background:linear-gradient(135deg,#6366f1,#8b5cf6); color:#fff; border-color:transparent; font-weight:700;}
+  #search{
+    background:var(--panel); border:1px solid var(--line); color:var(--txt);
+    border-radius:10px; padding:8px 14px; font-size:13px; width:190px; outline:none;
+  }
+  #search:focus{border-color:#818cf8;}
+  .spacer{flex:1;}
+  .hint{font-size:12px; color:var(--faint);}
+  /* ---------- layout ---------- */
+  main{display:flex; height:calc(100vh - 118px); position:relative; z-index:5;}
+  #canvasWrap{flex:1; position:relative; overflow:hidden;}
+  svg{width:100%; height:100%; display:block; cursor:grab; user-select:none;}
+  svg.panning{cursor:grabbing;}
+  /* ---------- table cards ---------- */
+  .tcard{
+    width:230px; border-radius:12px; overflow:hidden;
+    background:rgba(16,21,42,.92); border:1px solid var(--line);
+    box-shadow:0 6px 24px rgba(0,0,0,.45);
+    transition:box-shadow .2s, opacity .25s, transform .2s;
+    font-size:12px;
+  }
+  .tcard:hover{transform:translateY(-2px); box-shadow:0 10px 30px rgba(0,0,0,.6);}
+  .tcard.dimmed{opacity:.18;}
+  .tcard.selected{box-shadow:0 0 0 2px var(--dc,#818cf8), 0 10px 34px rgba(0,0,0,.6);}
+  .tcard.related{box-shadow:0 0 0 1.5px rgba(255,255,255,.35);}
+  .tcard.hit{animation:pulse 1.2s ease-in-out infinite;}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(34,211,238,.55);}50%{box-shadow:0 0 0 7px rgba(34,211,238,0);}}
+  .tcard .th{
+    padding:8px 12px; font-weight:700; font-size:13px; color:#fff;
+    display:flex; align-items:center; gap:8px;
+    background:linear-gradient(90deg, var(--dc)22, transparent 70%);
+    border-top:2px solid var(--dc); border-bottom:1px solid var(--line);
+    cursor:pointer;
+  }
+  .tcard .th .dot{width:8px;height:8px;border-radius:50%;background:var(--dc);flex:none;box-shadow:0 0 8px var(--dc);}
+  .tcard .cols{padding:4px 0 6px;}
+  .tcard .c{
+    display:flex; align-items:center; gap:6px; padding:2.5px 12px;
+    color:var(--dim); white-space:nowrap; line-height:17px;
+  }
+  .tcard .c .nm{color:var(--txt);}
+  .tcard .c .ty{margin-left:auto; color:var(--faint); font-size:10.5px; font-family:Consolas,monospace;}
+  .k{font-size:9.5px; font-weight:700; padding:0 4px; border-radius:4px; line-height:14px; flex:none;}
+  .k.pk{background:rgba(251,191,36,.18); color:#fbbf24;}
+  .k.fk{background:rgba(96,165,250,.16); color:#7cb3fc;}
+  .k.uk{background:rgba(52,211,153,.16); color:#34d399;}
+  /* ---------- edges ---------- */
+  .edge path{fill:none; stroke:#3b4a75; stroke-width:1.4; transition:stroke .2s, opacity .25s;}
+  .edge.logical path{stroke-dasharray:5 5;}
+  .edge.dimmed{opacity:.12;}
+  .edge.active path{stroke:#f472b6; stroke-width:2.2; filter:drop-shadow(0 0 5px rgba(244,114,182,.6));}
+  .elabel{font-size:10.5px; fill:#66779e; paint-order:stroke; stroke:#0a0e1a; stroke-width:3px; transition:opacity .25s;}
+  .elabel.dimmed{opacity:.1;}
+  .elabel.active{fill:#fda4af; font-weight:700;}
+  /* ---------- group frames ---------- */
+  .gframe{fill:rgba(255,255,255,.022); stroke:#273056; stroke-dasharray:7 6; rx:18px;}
+  .gtitle{font-size:13px; font-weight:700; fill:var(--faint); letter-spacing:1px;}
+  /* ---------- flow nodes ---------- */
+  .fnode{cursor:pointer; transition:opacity .3s;}
+  .fnode.dimmed{opacity:.25;}
+  .fnode rect.body{fill:rgba(16,21,42,.94); stroke:#33406b; stroke-width:1.5; rx:14px; transition:all .2s;}
+  .fnode:hover rect.body{stroke:#8b9cf9;}
+  .fnode.active rect.body{stroke:var(--fc,#818cf8); stroke-width:2.5; filter:drop-shadow(0 0 14px var(--fc,#818cf8));}
+  .fnode .fname{font-size:14px; font-weight:700; fill:#fff;}
+  .fnode .fsub{font-size:10.5px; fill:var(--dim);}
+  .fnode .ficon{font-size:19px;}
+  .fedge path{fill:none; stroke:#31406e; stroke-width:2; stroke-dasharray:7 7; animation:dashmove 1.2s linear infinite;}
+  @keyframes dashmove{to{stroke-dashoffset:-14;}}
+  .fedge.done path{stroke:#2c3a63; animation:none;}
+  .fedge.current path{stroke:#f472b6; stroke-width:3; filter:drop-shadow(0 0 6px rgba(244,114,182,.7));}
+  .fbadge circle{fill:#6366f1; stroke:#c7d2fe; stroke-width:1.2;}
+  .fbadge text{font-size:10.5px; font-weight:700; fill:#fff;}
+  .fbadge.dimmed{opacity:.25;}
+  #dot{fill:#fff; filter:drop-shadow(0 0 8px #f472b6) drop-shadow(0 0 16px #f472b6);}
+  /* ---------- side panel ---------- */
+  #panel{
+    width:390px; flex:none; border-left:1px solid var(--line);
+    background:rgba(13,18,38,.9); backdrop-filter:blur(10px);
+    overflow-y:auto; padding:20px; transition:transform .3s;
+  }
+  #panel h2{font-size:17px; margin-bottom:4px; display:flex; align-items:center; gap:9px;}
+  #panel .pdomain{font-size:11px; padding:2px 10px; border-radius:999px; font-weight:700;}
+  #panel .pdesc{font-size:12.5px; color:var(--dim); line-height:1.75; margin:10px 0 14px;}
+  #panel h3{font-size:12px; color:var(--faint); letter-spacing:2px; margin:16px 0 8px; text-transform:uppercase;}
+  .ptable{width:100%; border-collapse:collapse; font-size:12px;}
+  .ptable td{padding:5px 8px; border-bottom:1px solid #1a2140; color:var(--dim);}
+  .ptable td:first-child{color:var(--txt); font-family:Consolas,monospace; font-size:11.5px;}
+  .ppoint{
+    background:var(--panel); border:1px solid var(--line); border-left:3px solid #818cf8;
+    border-radius:8px; padding:9px 12px; font-size:12.5px; color:#b9c4e0; line-height:1.7; margin-bottom:8px;
+  }
+  .pcode{
+    font-family:Consolas,monospace; font-size:11px; color:#7dd3fc;
+    background:#0b1120; border:1px solid #1c2a4a; border-radius:8px; padding:8px 11px; word-break:break-all;
+  }
+  .prel{display:flex; gap:8px; align-items:center; font-size:12px; padding:6px 10px; border-radius:8px; background:var(--panel); border:1px solid var(--line); margin-bottom:6px; cursor:pointer;}
+  .prel:hover{border-color:#818cf8;}
+  .prel .arr{color:#f472b6;}
+  .prel code{color:#7cb3fc; font-size:11px;}
+  /* ---------- step card ---------- */
+  #stepCard{
+    position:absolute; left:24px; bottom:24px; width:520px; z-index:10;
+    background:rgba(13,18,38,.94); border:1px solid #2a3763; border-radius:16px;
+    padding:18px 20px; backdrop-filter:blur(10px);
+    box-shadow:0 12px 40px rgba(0,0,0,.55);
+  }
+  #stepCard .stitle{font-size:14px; font-weight:700; color:#fff; display:flex; gap:10px; align-items:center;}
+  #stepCard .snum{
+    background:linear-gradient(135deg,#6366f1,#a855f7); color:#fff; font-weight:800;
+    min-width:26px; height:26px; border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:13px;
+  }
+  #stepCard .sdetail{font-size:12.5px; color:#a9b6d8; line-height:1.8; margin-top:9px;}
+  #stepCard .skey{margin-top:10px; font-size:12px; color:#fda4af; background:rgba(244,114,182,.08); border:1px solid rgba(244,114,182,.25); border-radius:8px; padding:8px 11px; line-height:1.7;}
+  #stepCard .scode{margin-top:8px; font-family:Consolas,monospace; font-size:10.5px; color:#5f719c;}
+  #stepCard .sbtns{display:flex; gap:8px; margin-top:13px; align-items:center;}
+  #stepCard .progress{flex:1; height:4px; background:#1c2547; border-radius:99px; overflow:hidden;}
+  #stepCard .progress i{display:block; height:100%; background:linear-gradient(90deg,#22d3ee,#a855f7); border-radius:99px; transition:width .4s;}
+  .legend{display:flex; flex-wrap:wrap; gap:8px;}
+  .lchip{display:flex; align-items:center; gap:6px; font-size:11.5px; color:var(--dim); background:var(--panel); border:1px solid var(--line); border-radius:999px; padding:4px 11px; cursor:pointer;}
+  .lchip i{width:9px;height:9px;border-radius:50%;}
+  /* ---------- 请求时序图 ---------- */
+  .lifeline{stroke:#273056;stroke-dasharray:5 6;stroke-width:1.3;}
+  .actor{fill:rgba(16,21,42,.95);stroke:#33406b;stroke-width:1.5;}
+  .actor .aname{font-size:13px;font-weight:700;fill:#fff;}
+  .actor .asub{font-size:10px;fill:#7c8bb0;}
+  .msg{fill:none;stroke:#41527f;stroke-width:1.6;marker-end:url(#arrowG);}
+  .msg.past{stroke:#2c3a63;}
+  .msg.current{stroke:#f472b6;stroke-width:2.6;marker-end:url(#arrowP);filter:drop-shadow(0 0 6px rgba(244,114,182,.6));}
+  .mlabel{font-size:11px;fill:#8fa0c9;paint-order:stroke;stroke:#0a0e1a;stroke-width:3px;}
+  .sbadge circle{fill:#241d3f;stroke:#6d5bb0;stroke-width:1.1;}
+  .sbadge text{font-size:9.5px;fill:#cabdf5;font-weight:700;}
+  .reqnode{cursor:pointer;}
+  .reqnode rect.body{fill:rgba(16,21,42,.94);stroke:#33406b;stroke-width:1.5;}
+  .reqnode:hover rect.body{stroke:#8b9cf9;}
+  .reqnode.active rect.body{stroke-width:2.6;}
+  .reqnode .rname{font-size:13.5px;font-weight:700;fill:#fff;}
+  .reqnode .rsub{font-size:10px;fill:#7c8bb0;font-family:Consolas,monospace;}
+  .redge path{fill:none;stroke:#31406e;stroke-width:1.7;}
+  .redge text{font-size:10.5px;fill:#66779e;paint-order:stroke;stroke:#0a0e1a;stroke-width:3px;}
+  ::-webkit-scrollbar{width:9px;} ::-webkit-scrollbar-thumb{background:#263055;border-radius:9px;}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">🧭</div>
+  <div>
+    <h1>Enterprise Knowledge Copilot · 架构全景图</h1>
+    <div class="sub">企业知识治理 Agent 平台 —— 数据库关系 × 中间件数据流转 交互式图谱</div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b>23</b><span>数据表</span></div>
+    <div class="stat"><b>28</b><span>关系</span></div>
+    <div class="stat"><b>3+17</b><span>场景/请求</span></div>
+    <div class="stat"><b>14</b><span>中间件/组件</span></div>
+  </div>
+</header>
+
+<div id="toolbar">
+  <div class="tabs">
+    <button class="tab active" data-view="er">🗄️ 数据库 ER 图</button>
+    <button class="tab" data-view="flow">🔀 数据流转图</button>
+    <button class="tab" data-view="req">🧬 请求生命周期</button>
+  </div>
+  <span id="erTools">
+    <input id="search" placeholder="🔍 搜索表名 / 字段…">
+    <button class="pill" id="fitBtn">⤢ 适应屏幕</button>
+    <button class="pill" id="resetBtn">↺ 重置视图</button>
+  </span>
+  <span id="flowTools" style="display:none; gap:8px;">
+    <button class="pill scenario active" data-s="0">📤 文档上传管线</button>
+    <button class="pill scenario" data-s="1">💬 RAG 问答链路</button>
+    <button class="pill scenario" data-s="2">🩹 知识缺口自愈闭环</button>
+    <button class="pill play" id="playBtn">▶ 播放导览</button>
+  </span>
+  <span id="reqTools" style="display:none; gap:6px;">
+    <button class="pill reqsub active" data-sub="seq">⏱ 时序图</button>
+    <button class="pill reqsub" data-sub="rel">🔗 请求关系图</button>
+    <span style="width:8px;display:inline-block;"></span>
+    <span id="reqPills" style="display:inline-flex;gap:6px;flex-wrap:wrap;"></span>
+    <button class="pill play" id="reqPlayBtn">▶ 播放</button>
+  </span>
+  <span class="spacer"></span>
+  <span class="hint">拖动平移 · 滚轮缩放 · 点击节点看详情</span>
+</div>
+
+<main>
+  <div id="canvasWrap">
+    <svg id="svg" tabindex="0"></svg>
+    <div id="stepCard" style="display:none;"></div>
+  </div>
+  <aside id="panel"></aside>
+</main>
+
+<script>
+/* ================================================================
+   数据：领域 / 表 / 关系
+================================================================ */
+const DOMAINS = {
+  auth:       {name:"认证与 RBAC",      color:"#22d3ee", note:"动作级授权：你能做什么"},
+  document:   {name:"文档域",           color:"#a78bfa", note:"行级授权与版本化：你能读哪份"},
+  chat:       {name:"会话域",           color:"#34d399", note:"ownership 隔离"},
+  evaluation: {name:"评测域",           color:"#fbbf24", note:"质量度量与统计验收"},
+  gap:        {name:"知识缺口",         color:"#fb7185", note:"Agent 自改进闭环"},
+  governance: {name:"治理域",           color:"#94a3b8", note:"审计与人审"},
+};
+
+/* cols: [name, type, key]  key: PK/FK/UK/null */
+const TABLES = [
+{id:"departments", domain:"auth", x:60, y:130, code:"models/department.py",
+ desc:"部门表。RBAC 与 ACL 共享的组织维度：users.department_id 决定“我是谁”，document_acl.department_id 决定“谁能看”。",
+ points:["同一张表被两条权限链引用——RBAC（用户归属）和 ACL（文档授权）的连接点之一。"],
+ cols:[["id","UUID","PK"],["name","VARCHAR(100)",null],["description","TEXT",null]]},
+
+{id:"users", domain:"auth", x:60, y:300, code:"models/user.py",
+ desc:"用户表。credential_version 支撑“改密即全端下线”；status≠1 时登录、刷新、验签三处全部拒绝。",
+ points:["credential_version 写进 JWT，改密码 +1 后所有旧 token 立即失效。","department_id 是 ACL“部门授权”匹配的依据。"],
+ cols:[["id","UUID","PK"],["username","VARCHAR(50)","UK"],["email","VARCHAR(100)","UK"],["password_hash","VARCHAR(255)",null],["credential_version","INT",null],["department_id","UUID","FK"],["status","SMALLINT",null]]},
+
+{id:"roles", domain:"auth", x:350, y:130, code:"models/role.py",
+ desc:"角色表。code 是唯一业务键（ADMIN/ENGINEER/…）。它同时被 user_roles（RBAC）和 document_acl（ACL）引用——两套权限体系的桥。",
+ points:["code ∈ {admin, super_admin, administrator} 即隐式持有全部权限。"],
+ cols:[["id","UUID","PK"],["name","VARCHAR(50)",null],["code","VARCHAR(50)","UK"],["description","TEXT",null]]},
+
+{id:"permissions", domain:"auth", x:350, y:300, code:"models/permission.py",
+ desc:"权限表。动作级授权的最小单元：document:write / rag:query / tool:execute / observability:read 等 11 个。",
+ points:["权限不写入 JWT——每请求实时联查，管理员变更下一请求即生效。"],
+ cols:[["id","UUID","PK"],["name","VARCHAR(100)",null],["code","VARCHAR(100)","UK"]]},
+
+{id:"user_roles", domain:"auth", x:60, y:560, code:"models/user.py",
+ desc:"用户-角色关联表。复合主键 (user_id, role_id)：重复授权在数据库层天然幂等，无需先查后插。",
+ points:["get_user_roles / get_user_permissions 的起点。"],
+ cols:[["user_id","UUID","PK·FK"],["role_id","UUID","PK·FK"]]},
+
+{id:"role_permissions", domain:"auth", x:350, y:560, code:"models/role.py",
+ desc:"角色-权限关联表。管理员调整权限只动这张表（update_role_permissions 整体替换 + 存在性校验）。",
+ points:["四表联查权限链：user_roles→roles→role_permissions→permissions。"],
+ cols:[["role_id","UUID","PK·FK"],["permission_id","UUID","PK·FK"]]},
+
+{id:"documents", domain:"document", x:660, y:150, code:"models/document.py",
+ desc:"文档主表（逻辑文档）。active_version/pending_version 双指针让“构建中”与“服役中”版本共存；upload_user_id 保证上传者永远保留访问权；tenant_id 做多租户隔离。",
+ points:["检索永远只命中 active_version——重建索引期间旧版本继续服役，失败可回滚。","无权访问返回 404 而非 403：存在性不泄露。"],
+ cols:[["id","UUID","PK"],["tenant_id","VARCHAR(36)",null],["title","VARCHAR(255)",null],["filename","VARCHAR(255)",null],["object_key","VARCHAR(500)",null],["file_size","BIGINT",null],["file_type","VARCHAR(50)",null],["document_hash","CHAR(64)",null],["upload_user_id","UUID","FK"],["status","VARCHAR(50)",null],["version","INT",null],["active_version","INT",null],["pending_version","INT·NULL",null],["retry_count","INT",null]]},
+
+{id:"document_versions", domain:"document", x:950, y:130, code:"models/document.py",
+ desc:"不可变内容快照表。每次内容变更产生一行新快照（含 object_key 与构建配置版本），旧快照永不改写。",
+ points:["UNIQUE(document_id, version)；替换上传走 side-by-side 构建，原子激活。"],
+ cols:[["id","UUID","PK"],["document_id","UUID","FK"],["version","INT",null],["title","VARCHAR(255)",null],["object_key","VARCHAR(500)",null],["document_hash","CHAR(64)",null],["status","VARCHAR(50)",null],["parser_version","VARCHAR(100)",null],["chunker_version","VARCHAR(100)",null],["embedding_version","VARCHAR(100)",null],["error","TEXT·NULL",null]]},
+
+{id:"document_chunks", domain:"document", x:660, y:500, code:"models/document.py",
+ desc:"切片表，BM25 语料的单一事实源。注意：本表不存任何权限列——与权限的唯一联系是 document_id 外键。",
+ points:["UNIQUE(document_id, document_version, chunk_index) 让重复投递收敛。","chunk_type=parent 是上下文容器不进索引；child 携带 parent_chunk_id 支持父块展开。"],
+ cols:[["id","UUID","PK"],["document_id","UUID","FK"],["document_version","INT",null],["chunk_index","INT",null],["chunk_text","TEXT",null],["chunk_hash","CHAR(64)",null],["chunk_type","VARCHAR(20)",null],["parent_chunk_id","UUID·NULL","FK"],["chunk_strategy","VARCHAR(40)",null],["chunk_metadata","JSON",null]]},
+
+{id:"document_acl", domain:"document", x:950, y:400, code:"models/document.py",
+ desc:"行级授权表——文件读取鉴权的核心。每行授予一个主体，CheckConstraint 强制 department/role/user 三选一；没有任何行的文档 = 公开。",
+ points:["三个独立唯一约束绕开 MySQL“NULL 不参与复合唯一”语义，授权幂等。","accessible_document_ids 就是对这张表 + 公开文档的两腿并集查询。"],
+ cols:[["id","UUID","PK"],["document_id","UUID","FK"],["department_id","UUID·NULL","FK"],["role_id","UUID·NULL","FK"],["user_id","UUID·NULL","FK"]]},
+
+{id:"document_outbox", domain:"document", x:950, y:640, code:"models/outbox.py",
+ desc:"事务性 Outbox。消费者把“下一阶段事件”和业务写入放进同一事务，dispatcher 再异步投递——DB 与 MQ 永不双写失衡。",
+ points:["SELECT … FOR UPDATE SKIP LOCKED 让多个 dispatcher 水平扩展不抢行。","有界重试（10 次封顶）后 FAILED 终态，无无限热循环。"],
+ cols:[["id","VARCHAR(36)","PK"],["event_id","VARCHAR(36)","UK"],["document_id","UUID","FK"],["document_version","INT",null],["event_type","VARCHAR(50)",null],["routing_key","VARCHAR(50)",null],["payload","TEXT",null],["correlation_id","VARCHAR(36)",null],["status","VARCHAR(20)",null],["attempts","INT",null]]},
+
+{id:"tenant_corpus_versions", domain:"document", x:660, y:800, code:"models/document.py",
+ desc:"租户语料版本表。任何语料变更 bump corpus_version，RAG 缓存键随之变化——全量缓存原子失效，无需 FLUSHDB。",
+ points:["缓存键：rag:cache:{ver}:{tenant}:{acl指纹}:{corpus_version}:{strategy}:{问题hash}。"],
+ cols:[["id","UUID","PK"],["tenant_id","VARCHAR(36)",null],["corpus_version","INT",null]]},
+
+{id:"processed_events", domain:"document", x:660, y:990, code:"models/outbox.py",
+ desc:"消费去重表——幂等消费的最后一道闸。消费者用 SAVEPOINT 包住对本表的插入，event_id 主键冲突时只回滚去重插入本身，已完成的 chunk 写入不受影响，重复投递由此变成 no-op。",
+ points:["event_id 即主键：去重判定与业务写入在同一事务，崩溃重投也安全。","document_id 是普通索引列而非外键——去重记录的生命周期独立于文档。"],
+ cols:[["event_id","VARCHAR(36)","PK"],["document_id","VARCHAR(36)",null],["event_type","VARCHAR(50)",null],["document_version","INT",null],["processed_at","DATETIME",null]]},
+
+{id:"chat_sessions", domain:"chat", x:1240, y:130, code:"models/chat.py",
+ desc:"会话表。user_id 即 ownership：跨用户的读/写/删一律 404（SessionNotFoundError），存在性不泄露。",
+ points:["strategy 字段支持每会话覆盖 RAG 策略（FAST_FAQ/STANDARD/DEEP_RESEARCH）。"],
+ cols:[["id","UUID","PK"],["user_id","UUID","FK"],["title","VARCHAR(255)",null],["summary","TEXT",null],["strategy","VARCHAR(50)·NULL",null]]},
+
+{id:"chat_messages", domain:"chat", x:1240, y:300, code:"models/chat.py",
+ desc:"消息表。negative 反馈触发知识缺口归并；negative_gap_recorded 防止同一条消息重复建缺口。",
+ points:["反馈写库 → 归一化归并 → 缺口优先级重算，全在一个事务里。"],
+ cols:[["id","UUID","PK"],["session_id","UUID","FK"],["role","VARCHAR(20)",null],["content","TEXT",null],["token_count","INT",null],["feedback","VARCHAR(20)·NULL",null],["feedback_reason","VARCHAR(100)·NULL",null],["negative_gap_recorded","BOOL",null]]},
+
+{id:"evaluation_datasets", domain:"evaluation", x:1240, y:590, code:"models/evaluation.py",
+ desc:"评测数据集。ground truth 用稳定定位符（heading_path / 页码 / 关键短语），不绑易失的 chunk_id——重切分后标注依然有效。",
+ points:["数据集内容做 SHA-256 指纹，写进每次评测的实验元数据，保证可复现。"],
+ cols:[["id","UUID","PK"],["question","TEXT",null],["ground_truth","TEXT",null],["expected_documents","JSON",null],["expected_evidence","JSON",null],["tenant_id","VARCHAR(36)·NULL",null],["category","VARCHAR(100)",null]]},
+
+{id:"evaluation_records", domain:"evaluation", x:1240, y:810, code:"models/evaluation.py",
+ desc:"评测记录。检索指标（recall@k/MRR/NDCG）+ 证据级指标 + 4 维 LLM-judge 分数。judge 失败记 NULL 而非 0，聚合时剔除——一次 429 不会被算成零分。",
+ points:["run_phase 区分 BASELINE / POST_REMEDIATION，支撑缺口闭环的前后对比。"],
+ cols:[["id","UUID","PK"],["dataset_id","UUID","FK"],["recall_at_k","FLOAT",null],["mrr","FLOAT",null],["faithfulness","FLOAT",null],["context_precision","FLOAT",null],["answer_relevancy","FLOAT",null],["completeness","FLOAT",null],["evidence_recall_at_k","FLOAT",null],["evidence_precision_at_k","FLOAT",null],["evidence_mrr","FLOAT",null],["evidence_text_coverage","FLOAT",null],["judge_reasoning","TEXT·NULL",null],["llm_judge_scores","JSON·NULL",null],["knowledge_gap_id","UUID·NULL","FK"],["run_phase","VARCHAR(30)",null]]},
+
+{id:"knowledge_gaps", domain:"gap", x:1540, y:130, code:"models/knowledge_gap.py",
+ desc:"知识缺口——Agent 自改进闭环的核心。七态状态机（OPEN→IN_PROGRESS→WAITING_FOR_INDEX→REEVALUATION_QUEUED→REEVALUATING→…）；优先级 = 问题数 × 失败率 × 业务权重。",
+ points:["修复后自动回归：四指标同时达标（目标分/最小提升/recall@k=1.0/忠实度）才归档。","normalized_question 用 NFKC + 字符 bigram 归并相似问题——专为中文设计，不花 LLM 调用。"],
+ cols:[["id","UUID","PK"],["tenant_id","VARCHAR(36)·NULL",null],["question","TEXT",null],["gap_type","VARCHAR(50)",null],["frequency","INT",null],["normalized_question","VARCHAR(500)",null],["question_count","INT",null],["failure_count","INT",null],["business_weight","FLOAT",null],["priority_score","FLOAT",null],["assigned_to","VARCHAR(36)·NULL",null],["remediation_document_id","UUID·NULL","FK"],["remediation_document_version","INT·NULL",null],["verification_requested_by","UUID·NULL","FK"],["evaluation_dataset_id","UUID·NULL","FK"],["baseline_score","FLOAT·NULL",null],["latest_score","FLOAT·NULL",null],["target_score","FLOAT",null],["status","VARCHAR(30)",null]]},
+
+{id:"knowledge_gap_occurrences", domain:"gap", x:1540, y:620, code:"models/knowledge_gap.py",
+ desc:"缺口出现记录表。每次负反馈一行；(tenant_id, idempotency_key) 唯一约束让重复提交幂等返回已有缺口，而不是制造重复工单。",
+ points:["反馈幂等的关键：同一条幂等键重放不会产生第二个缺口。","answer_snapshot 留存当时答案原文，便于事后复盘与对比。"],
+ cols:[["id","UUID","PK"],["tenant_id","VARCHAR(36)",null],["gap_id","UUID","FK"],["source_type","VARCHAR(50)",null],["source_id","VARCHAR(36)·NULL",null],["idempotency_key","VARCHAR(160)",null],["user_id","VARCHAR(36)·NULL",null],["question","TEXT",null],["answer_snapshot","TEXT·NULL",null],["reason","VARCHAR(100)·NULL",null]]},
+
+{id:"audit_logs", domain:"governance", x:1830, y:130, code:"models/audit_log.py",
+ desc:"审计日志。与业务写同一事务提交（同生共死）；user_id 是逻辑关联（无 FK）——审计不因删除用户而级联丢失。",
+ points:["action 取值：upload / delete / acl_change / tool_execute:* …"],
+ cols:[["id","UUID","PK"],["user_id","VARCHAR(36)·NULL",null],["action","VARCHAR(100)",null],["resource_type","VARCHAR(100)",null],["resource_id","VARCHAR(36)·NULL",null]]},
+
+{id:"agent_approval_requests", domain:"governance", x:1830, y:330, code:"models/agent_approval.py",
+ desc:"HITL 审批单（Agent 的“刹车”）。五态状态机；职责分离——申请人不能审批自己的操作；拒绝必须填理由；决策用 FOR UPDATE 行锁防并发双批。",
+ points:["(session_id, requester_id) 幂等创建，防重复提交产生审批洪流。"],
+ cols:[["id","UUID","PK"],["session_id","VARCHAR(36)",null],["requester_id","VARCHAR(36)",null],["tenant_id","VARCHAR(64)",null],["question","TEXT",null],["payload","JSON",null],["status","VARCHAR(20)",null],["approver_id","VARCHAR(36)·NULL",null],["reason","VARCHAR(500)·NULL",null],["result_answer","TEXT·NULL",null],["decided_at","DATETIME·NULL",null]]},
+
+{id:"tool_approvals", domain:"governance", x:1830, y:680, code:"models/tool_approval.py",
+ desc:"工具级审批记录。按 (tool_name, user_id, param_hash) 绑定——批准“改文档 A 的 ACL”不能被重放到文档 B；admin 也不自动放行。",
+ points:["param_hash = sha256(排序后的参数 JSON)；唯一约束 DB 层兜底。"],
+ cols:[["id","UUID","PK"],["tool_name","VARCHAR(100)",null],["user_id","VARCHAR(36)",null],["param_hash","CHAR(64)",null],["verdict","VARCHAR(10)",null],["approver_id","VARCHAR(36)",null],["reason","VARCHAR(500)·NULL",null]]},
+
+{id:"system_settings", domain:"governance", x:1830, y:930, code:"models/system_setting.py",
+ desc:"系统配置表。updated_by 外键 ondelete=SET NULL——配置留存，操作者可离职。",
+ points:["默认 RAG 策略等运行时开关存这里，改配置不用发版。"],
+ cols:[["id","UUID","PK"],["key","VARCHAR(100)",null],["value","JSON",null],["version","INT",null],["updated_by","UUID·NULL","FK"]]},
+];
+
+/* 关系：from 表的字段 → to 表；type: fk | logical */
+const EDGES = [
+ {f:"users", t:"departments", c:"department_id", type:"fk"},
+ {f:"user_roles", t:"users", c:"user_id", type:"fk"},
+ {f:"user_roles", t:"roles", c:"role_id", type:"fk"},
+ {f:"role_permissions", t:"roles", c:"role_id", type:"fk"},
+ {f:"role_permissions", t:"permissions", c:"permission_id", type:"fk"},
+ {f:"documents", t:"users", c:"upload_user_id", type:"fk"},
+ {f:"document_chunks", t:"documents", c:"document_id", type:"fk"},
+ {f:"document_chunks", t:"document_chunks", c:"parent_chunk_id (自引用)", type:"fk"},
+ {f:"document_versions", t:"documents", c:"document_id", type:"fk"},
+ {f:"document_acl", t:"documents", c:"document_id", type:"fk"},
+ {f:"document_acl", t:"departments", c:"department_id", type:"fk"},
+ {f:"document_acl", t:"roles", c:"role_id", type:"fk"},
+ {f:"document_acl", t:"users", c:"user_id", type:"fk"},
+ {f:"document_outbox", t:"documents", c:"document_id", type:"fk"},
+ {f:"chat_sessions", t:"users", c:"user_id", type:"fk"},
+ {f:"chat_messages", t:"chat_sessions", c:"session_id", type:"fk"},
+ {f:"evaluation_records", t:"evaluation_datasets", c:"dataset_id", type:"fk"},
+ {f:"evaluation_records", t:"knowledge_gaps", c:"knowledge_gap_id", type:"fk"},
+ {f:"knowledge_gaps", t:"documents", c:"remediation_document_id", type:"fk"},
+ {f:"knowledge_gaps", t:"users", c:"verification_requested_by", type:"fk"},
+ {f:"knowledge_gaps", t:"evaluation_datasets", c:"evaluation_dataset_id", type:"fk"},
+ {f:"system_settings", t:"users", c:"updated_by (SET NULL)", type:"fk"},
+ {f:"audit_logs", t:"users", c:"user_id（逻辑关联，无 FK）", type:"logical"},
+ {f:"agent_approval_requests", t:"users", c:"requester / approver（逻辑）", type:"logical"},
+ {f:"tool_approvals", t:"users", c:"user / approver（逻辑）", type:"logical"},
+ {f:"knowledge_gap_occurrences", t:"knowledge_gaps", c:"gap_id (CASCADE)", type:"fk"},
+ {f:"knowledge_gap_occurrences", t:"users", c:"user_id（逻辑）", type:"logical"},
+ {f:"processed_events", t:"documents", c:"document_id（索引列）", type:"logical"},
+];
+
+const GROUPS = [
+ {name:"认证与 RBAC —— 动作级授权", domain:"auth", members:["departments","users","user_roles","roles","permissions","role_permissions"]},
+ {name:"文档域 —— 行级授权 + 版本化", domain:"document", members:["documents","document_versions","document_chunks","document_acl","document_outbox","tenant_corpus_versions","processed_events"]},
+ {name:"会话域 —— ownership 隔离", domain:"chat", members:["chat_sessions","chat_messages"]},
+ {name:"评测域 —— 质量度量", domain:"evaluation", members:["evaluation_datasets","evaluation_records"]},
+ {name:"知识缺口 —— Agent 自改进", domain:"gap", members:["knowledge_gaps","knowledge_gap_occurrences"]},
+ {name:"治理域 —— 审计与人审", domain:"governance", members:["audit_logs","agent_approval_requests","tool_approvals","system_settings"]},
+];
+
+/* ================================================================
+   数据：流转视图
+================================================================ */
+const FLOW_NODES = {
+ client:    {name:"Client",        sub:"浏览器 / 调用方",      icon:"🖥️", x:40,  y:470, color:"#e2e8f0", desc:"所有请求携带 Bearer JWT；通过 SSE 接收流式答案。"},
+ fastapi:   {name:"FastAPI 网关",  sub:"认证 + RBAC + 审计",   icon:"🚪", x:290, y:470, color:"#22d3ee", desc:"只做 HTTP 关注点：验签、权限门禁、构建 SecurityContext、写审计。业务逻辑全部下沉到服务层。"},
+ langgraph: {name:"LangGraph 编排",sub:"意图·检索·生成·校验",  icon:"🕸️", x:560, y:630, color:"#818cf8", desc:"11 节点状态图：意图四路分流，Self-RAG 有界改写环，生成后 answer_verification + faithfulness_check 两级自检。"},
+ worker:    {name:"Worker 消费者", sub:"parse / embed / index",icon:"⚙️", x:830, y:630, color:"#818cf8", desc:"三段式消费者 + 知识缺口复评消费者。幂等去重、版本守卫、失败标记 FAILED，全部有界重试。"},
+ dispatcher:{name:"Outbox 派发器", sub:"SKIP LOCKED 轮询",     icon:"📮", x:1080,y:200, color:"#818cf8", desc:"轮询 document_outbox 的 PENDING 事件并投递 broker；行锁防多实例抢行；10 次封顶后 FAILED 终态。"},
+ mysql:     {name:"MySQL",         sub:"业务数据 + ACL 真身",  icon:"🐬", x:560, y:220, color:"#38bdf8", desc:"单一事实源：业务表、document_acl、Outbox、BM25 语料（document_chunks）都在这里。"},
+ redis:     {name:"Redis",         sub:"缓存 + 吊销名单",      icon:"⚡", x:860, y:170, color:"#f87171", desc:"会话缓存、RAG 答案缓存（键含 ACL 指纹）、embedding 缓存（chunk_hash 键）、JWT jti 吊销名单。"},
+ rabbitmq:  {name:"RabbitMQ",      sub:"TOPIC 交换机 + DLQ",   icon:"🐰", x:1080,y:420, color:"#fb923c", desc:"copilot 交换机下挂 document.parse / document.embed / document.index / knowledge_gap.reverify 四条队列，各带死信队列。"},
+ milvus:    {name:"Milvus",        sub:"稠密向量检索",         icon:"🧮", x:1140,y:700, color:"#a78bfa", desc:"向量 + 标量列（document_id / ACL 副本 / document_version），支持过滤器下推，检索只命中激活版本。"},
+ minio:     {name:"MinIO",         sub:"原始文件对象存储",     icon:"🪣", x:290, y:760, color:"#facc15", desc:"原始字节按 object_key 存取；上传先写对象再建行，DB 失败时补偿删除，杜绝孤儿对象。"},
+ llm:       {name:"GPT-4o",        sub:"意图 / 改写 / 生成 / 评审", icon:"🤖", x:1410,y:520, color:"#34d399", desc:"生成与 LLM-judge 评分共用；重试时裁剪上下文；调用前必经 Context Guard 复核引用来源。"},
+ embedding: {name:"百炼 Embedding", sub:"text-embedding-v4 远程 API", icon:"🧬", x:1370,y:260, color:"#2dd4bf", desc:"当前运行与测评通过 DashScope 远程 API 完成 chunk 向量化；结果被 Redis 以 chunk_hash 缓存。代码可选远程/本地 BGE。"},
+ reranker:  {name:"百炼 Reranker",  sub:"qwen3-rerank 远程 API", icon:"🎯", x:1370,y:760, color:"#2dd4bf", desc:"当前通过 DashScope 对 RRF 融合候选精排；远程调用失败时尝试本地 BGE，再失败则保留融合序。"},
+ prometheus:{name:"Prometheus",    sub:"指标与降级追踪",       icon:"📈", x:860, y:870, color:"#f472b6", desc:"管线时长、DLQ、outbox 延迟/积压、degradation_events、工具执行、缓存命中率……全链路可观测。"},
+};
+
+const SCENARIOS = [
+{ name:"📤 文档上传管线", desc:"从上传到可检索：事务性 Outbox 串联的三段异步管线",
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /documents/upload",detail:"携带 Bearer JWT 上传文件。FastAPI 先做认证（401）与 require_permission(\"document:write\") 权限门（403）。",key:"RBAC 管动作：有没有上传权限，与文件内容无关。",code:"interfaces/documents/router.py:113"},
+  {f:"fastapi",t:"minio",label:"校验后写原始对象",detail:"扩展名/MIME/魔数签名/大小/zip 炸弹五重校验全部通过后，字节写入 MinIO。顺序很关键：先存对象、再建行——DB 回滚时补偿删除对象，绝不出现“有行无对象”。",key:"副作用排序：validate → put_object → 建行(flush) → outbox。",code:"application/document/service.py:433"},
+  {f:"fastapi",t:"mysql",label:"同事务：文档行 + ACL + Outbox",detail:"documents 行、document_acl 授权行、document_outbox 的 parse 事件在同一事务提交。事件此刻还没进 MQ——它先作为一行数据落库。",key:"事务性 Outbox：业务写与事件写同生共死，杜绝双写不一致。",code:"application/document/service.py:479"},
+  {f:"dispatcher",t:"rabbitmq",label:"领取并投递 document.parse",detail:"派发器用 SELECT … FOR UPDATE SKIP LOCKED 领取 PENDING 事件（多实例不抢行），带 publisher confirm 投递，成功才标记 DISPATCHED。",key:"投递失败有界重试（10 次封顶），超时进入 FAILED 终态。",code:"infrastructure/messaging/outbox_dispatcher.py"},
+  {f:"rabbitmq",t:"worker",label:"parse 消费者接单",detail:"消费者第一步就是 record_processed_event(event_id)：用 SAVEPOINT 包住去重插入，主键冲突只回滚 savepoint——已做的工作不丢，重复投递变 no-op。",key:"幂等是第一道关卡，先于一切业务逻辑。",code:"infrastructure/repositories/outbox.py:264"},
+  {f:"worker",t:"minio",label:"下载对象并解析切片",detail:"按 object_key 取回原始文件，解析为结构化元素后切分成 parent/child 两级 chunk。",key:"parent 是上下文容器不进索引；child 才是检索单元。"},
+  {f:"worker",t:"mysql",label:"写 chunks + outbox(embed)",detail:"document_chunks 落库（UNIQUE(文档,版本,序号) 保证重放收敛），同时同事务写入 document.embed 事件。工作前后各做一次版本守卫检查（check-twice）。",key:"解析中途文档被更新？事务回滚，僵尸事件根本不会出生。",code:"infrastructure/rabbitmq/consumers/parse.py:261"},
+  {f:"rabbitmq",t:"worker",label:"embed 消费者接单",detail:"对每个 child chunk 计算向量；以 chunk_hash 为键查 Redis 缓存，命中即跳过——同内容零重算。",key:"缓存键是内容的纯函数，天然幂等。"},
+  {f:"worker",t:"embedding",label:"百炼远程向量化",detail:"缓存 miss 的 chunk 调 DashScope text-embedding-v4，算完写回 Redis（embedding:{chunk_hash}）；BGE 是可选 Provider。",key:"当前运行与测评统一使用 DashScope，模型版本进入评测 provenance。"},
+  {f:"rabbitmq",t:"worker",label:"index 消费者接单",detail:"终端阶段：状态迁移 PROCESSING→INDEXING（守卫式），加载文档连同 acl_entries。",key:"ACL 在索引这一刻从 document_acl 现场读出。"},
+  {f:"worker",t:"milvus",label:"写向量节点并激活版本",detail:"build_text_nodes 把文档级 ACL 拍平成 department_ids/role_ids 标量字段，连同 document_version 一起写入 Milvus；先删旧版本节点再插入（幂等自愈），最后 CAS 激活 active_version。",key:"从此刻起新内容可检索；旧版本节点按 (doc_id, version) 精确清理。",code:"infrastructure/llamaindex/ingest.py:47"},
+  {f:"worker",t:"prometheus",label:"上报管线指标",detail:"pipeline_stage_duration / outbox_dispatch_lag / stale_events_total …… 每一步都有 Prometheus 眼睛。",key:"没有观测的异步管线等于盲飞。"},
+ ]},
+{ name:"💬 RAG 问答链路", desc:"一次问答背后的鉴权、双路检索与自我校验",
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /chat/chat/stream",detail:"Bearer JWT 进入。get_current_user 验签 + 查 jti 吊销名单 + 校验账户 ACTIVE + credential_version 匹配。",key:"认证四连查，任何一项不过都是 401。",code:"interfaces/users/router.py:44"},
+  {f:"fastapi",t:"mysql",label:"构建 SecurityContext",detail:"一次性解析 roles / permissions / department，并算出 accessible_document_ids（ACL 匹配 ∪ 公开文档，按 tenant 过滤）。结果冻结成不可变快照。",key:"边界解析一次，全链路只读——下游无人重新发明身份。",code:"application/auth/service.py:387"},
+  {f:"fastapi",t:"langgraph",label:"进入意图分流",detail:"intent_analysis 把问题四路分流：闲聊直接答、歧义反问、行动意图走 action_executor 调工具、知识意图进检索主链路。",key:"编排路由零 LLM 调用，0ms 开销。"},
+  {f:"langgraph",t:"redis",label:"查 RAG 答案缓存",detail:"缓存键 = rag:cache:{版本}:{租户}:{ACL指纹}:{语料版本}:{策略}:{问题hash}。不同权限范围的用户永远命中不同的键。",key:"ACL 指纹进键：一个权限下写的缓存绝不喂给另一个权限。",code:"rag/cache.py"},
+  {f:"langgraph",t:"milvus",label:"稠密检索（过滤器下推）",detail:"document_id IN (accessible) AND (doc_id, active_version) 版本对，作为元数据过滤器下推进 Milvus——越权 chunk 根本不进召回。",key:"预过滤而非后过滤：连“结果数量变化”这个侧信道都掐掉。",code:"infrastructure/llamaindex/retriever.py:251"},
+  {f:"langgraph",t:"mysql",label:"BM25 检索（SQL IN 下推）",detail:"进程内 BM25 直接对 MySQL 的 document_chunks 打分，同样的 accessible 集合以 SQL IN 下推；语料按 (ACL指纹, 语料指纹) 缓存。",key:"两条腿同一套权限集合，行为一致。"},
+  {f:"langgraph",t:"reranker",label:"百炼远程精排",detail:"RRF 融合两路结果、去重后交给 DashScope qwen3-rerank；远程调用失败时尝试本地 BGE，再失败则保留融合序。",key:"每个外部依赖都有降级链。"},
+  {f:"langgraph",t:"llm",label:"Context Guard 后生成",detail:"调用 GPT-4o 之前，Context Guard 用快照对每篇将被引用的文档再过一遍 ACL——防父块展开等环节引入越权内容。快照缺失则 fail-closed 返回空。",key:"宁可答不出，不可越权答。",code:"rag/nodes/answer_generation.py:48"},
+  {f:"langgraph",t:"client",label:"SSE 流式返回",detail:"答案带引用逐 token 推送；faithfulness_check 的判定随 metadata 一并返回。",key:"答案出 LLM 后还会做敏感信息脱敏。"},
+  {f:"fastapi",t:"mysql",label:"写消息 + 审计",detail:"问答消息落 chat_messages（ownership 校验在先），敏感操作写 audit_logs。",key:"跨用户会话一律 404，存在性不泄露。"},
+  {f:"langgraph",t:"prometheus",label:"埋点",detail:"rag_latency / retrieval_hits / verification_verdicts / cache hit …… 分策略统计。",key:"每个策略档位都有独立延迟画像。"},
+ ]},
+{ name:"🩹 知识缺口自愈闭环", desc:"一条负反馈如何变成可验收的治理工单",
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /messages/{id}/feedback",detail:"用户对某条回答点踩（负反馈 + 原因分类）。消息归属校验：别人的消息一律 404。",key:"反馈类型映射缺口类型：answer_not_relevant→low_relevance 等。"},
+  {f:"fastapi",t:"mysql",label:"归并或新建缺口",detail:"问题经 NFKC + 字符 bigram 归一化后匹配已有缺口（中文无空格分词，bigram 专为中文设计）；命中则 frequency+1 并重算优先级 = 问题数 × 失败率 × 业务权重。",key:"归并不花一次 LLM 调用——反馈路径必须便宜。",code:"domain/knowledge_gap/entities.py:56"},
+  {f:"fastapi",t:"mysql",label:"人工分诊（定目标）",detail:"知识运营在待办队列里按优先级分诊：指派负责人、设定 target_score 与 min_improvement，绑定修复文档与版本。状态 → WAITING_FOR_INDEX。",key:"FOR UPDATE 行锁保证分诊不并发踩踏。"},
+  {f:"worker",t:"mysql",label:"索引完成时同事务挂复评事件",detail:"index 消费者激活新版本时，在同一事务里为所有等待该 (文档,版本) 的缺口写 outbox 复评事件——事件与激活同生共死。",key:"文档行 FOR UPDATE 竞争序列化：只有一个入队者。",code:"infrastructure/rabbitmq/consumers/index.py:298"},
+  {f:"dispatcher",t:"rabbitmq",label:"投递 knowledge_gap.reverify",detail:"复评事件走与文档管线相同的 Outbox 派发机制：行锁领取、confirm 投递、有界重试。",key:"同一套可靠性设施，复用而非重造。"},
+  {f:"rabbitmq",t:"worker",label:"复评消费者接单",detail:"event_id 幂等去重；is_stale_event 检测版本是否已被更新取代（取代则标记 REEVALUATION_FAILED，不跑浪费的评测）。",key:"过期事件检测：只评“当下有效”的版本。"},
+  {f:"worker",t:"llm",label:"重跑原始问题并评分",detail:"用缺口里钉住的原始问题重跑 RAG（run_phase=POST_REMEDIATION），计算检索指标 + LLM-judge 四维分。",key:"评的是同一条问题、钉死的文档版本——前后可比。"},
+  {f:"worker",t:"mysql",label:"四指标裁决归档",detail:"latest ≥ target 且 improvement ≥ min 且 recall@k = 1.0 且 faithfulness ≥ target——四条同时满足才 ARCHIVED；否则带结构化诊断（baseline=…; latest=…）退回 IN_PROGRESS。",key:"自动归档的门槛是“可测量的恢复”，不是“看起来好了”。",code:"application/knowledge_gap/service.py:456"},
+ ]},
+];
+
+/* ================================================================
+   数据：请求生命周期
+================================================================ */
+const REQUESTS = [
+{id:"register", name:"注册", icon:"📝", method:"POST", path:"/api/v1/auth/register", color:"#4ade80",
+ desc:"身份的起点。公开端点，但受 ALLOW_SELF_REGISTER 总闸控制：默认关闭时整个路由 403——生产账号一律由管理员经 POST /users 开通，杜绝匿名开户。",
+ deps:[], feeds:["登录 -- 可登录的凭据"],
+ lanes:["client","fastapi","authsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /auth/register",detail:"用户名 + 邮箱 + 密码。免认证三端点之一（register / login / health），但先撞 ALLOW_SELF_REGISTER 开关：关闭则直接 403，提示联系管理员。",key:"自助注册是部署期决策，不是代码里写死的权利。",code:"interfaces/auth/router.py:49"},
+  {f:"fastapi",t:"authsvc",label:"register(username,email,password)",detail:"路由零业务逻辑：构造 AuthService，直接委托用例。"},
+  {f:"authsvc",t:"mysql",label:"用户名/邮箱双唯一检查",detail:"get_user_by_username 与 get_user_by_email 先查后建，任一命中即 UserAlreadyExistsError -> 400。",key:"服务层预检 + DB 唯一约束兜底，双层防线。",code:"application/auth/service.py:184"},
+  {f:"authsvc",t:"mysql",label:"bcrypt 摘要后建户",detail:"密码只以 bcrypt hash 落库；初始 status=ACTIVE、department_id 为空——部门与角色由管理员后续分配。",key:"明文密码在任何表、任何日志里都不存在。"},
+  {f:"fastapi",t:"client",label:"201 {id, username, email}",detail:"audit: register 与业务写同一事务提交——开户动作必留痕。"},
+ ]},
+{id:"login", name:"登录", icon:"🔑", method:"POST", path:"/api/v1/auth/login", color:"#34d399",
+ desc:"签发身份 token 的唯一入口（公开端点之一）。注意：JWT 里只有身份（sub/jti/credential_version），没有角色和权限。",
+ deps:[], feeds:["全部请求 -- Bearer access_token"],
+ lanes:["client","fastapi","authsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /auth/login",detail:"用户名 + 密码。仅 register / login / health 三个端点免认证。",key:"登录失败的三种情况（用户不存在/密码错/账户禁用）返回同一句话，防用户名枚举。",code:"application/auth/service.py:244"},
+  {f:"fastapi",t:"authsvc",label:"login(username, password)",detail:"路由零业务逻辑：构造 AuthService，直接委托用例。"},
+  {f:"authsvc",t:"mysql",label:"get_user_by_username",detail:"AuthRepository 查用户行（含 password_hash / status / credential_version）。"},
+  {f:"authsvc",t:"authsvc",label:"bcrypt 校验 + status==ACTIVE",detail:"自环：服务内完成校验，不产生外部调用。",key:"禁用账户即使密码正确也登录失败。"},
+  {f:"authsvc",t:"mysql",label:"get_user_roles",detail:"取角色列表（签发辅助信息；权限本身不进 token）。"},
+  {f:"authsvc",t:"client",label:"access + refresh",detail:"payload：sub / type / jti / exp / credential_version。",key:"权限不进 JWT：每请求实时联查，改角色下一请求即生效。",code:"application/auth/service.py:261"},
+ ]},
+{id:"refresh", name:"刷新", icon:"♻️", method:"POST", path:"/api/v1/auth/refresh", color:"#2dd4bf",
+ desc:"refresh token rotation：旧 refresh 单次使用即吊销，重放会被检测并告警。",
+ deps:["登录（先要有 refresh token）"], feeds:["全部请求 -- 轮换后的新 token"],
+ lanes:["client","fastapi","authsvc","redis","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer refresh token"},
+  {f:"fastapi",t:"authsvc",label:"refresh(token)"},
+  {f:"authsvc",t:"redis",label:"jti 已吊销？",detail:"读黑名单；存储异常一律按“已吊销”处理。",key:"认证边界 fail-closed：宁可误杀，不让已吊销 token 复活。",code:"application/auth/service.py:151"},
+  {f:"authsvc",t:"authsvc",label:"重放检测",detail:"已吊销的 jti 再次出现 = refresh 链被截获重放 -> 记录安全告警并拒绝。",key:"rotation 的标准配套：单次使用 + 重放即告警。"},
+  {f:"authsvc",t:"redis",label:"吊销旧 jti + 签发新对",detail:"写黑名单失败则拒绝本次刷新（旋转保证不能被破坏）。"},
+  {f:"authsvc",t:"mysql",label:"用户 ACTIVE + credential_version",detail:"改过密码或被禁用 -> 拒绝，不再铸造新 access token。"},
+  {f:"authsvc",t:"client",label:"新 access + refresh"},
+ ]},
+{id:"logout", name:"登出", icon:"🚪", method:"POST", path:"/api/v1/auth/logout", color:"#f87171",
+ desc:"一次性吊销 access（Authorization 头）+ refresh（HttpOnly Cookie）。故意免认证：已过期的 token 也必须能被注销——持有即权限，能出示就有权销毁。",
+ deps:["登录 -- 有 token 可吊销"], feeds:[],
+ lanes:["client","fastapi","authsvc","redis","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /auth/logout",detail:"免认证不是疏忽：过期 token 过不了验签，却仍需要被吊销；若吊销路径依赖认证成功，过期 token 就永远挂在那里。",key:"吊销不问 token 好坏，只问“是不是你出示的”。",code:"interfaces/auth/router.py:110"},
+  {f:"fastapi",t:"authsvc",label:"logout(access, refresh)",detail:"access 取自 Authorization 头；refresh 只从 HttpOnly Cookie 读（path 限定 /api/v1/auth/*），绝不走 body。",key:"Cookie 属性挡住 XSS 窃取：HttpOnly + Secure + SameSite=Lax + 路径限定。"},
+  {f:"authsvc",t:"redis",label:"jti 写入吊销名单",detail:"逐个解码（不校验 exp，允许注销已过期 token）、取 jti、以剩余寿命为 TTL 写黑名单——名单自修剪；格式非法的 token 直接跳过。",key:"TTL=剩余寿命：token 自然过期后名单条目自动消失，Redis 不膨胀。",code:"application/auth/service.py:534"},
+  {f:"authsvc",t:"client",label:"清 Cookie + {fully_revoked}",detail:"某个 jti 写黑名单失败（如 Redis 不可用）时，如实放进 unrevoked_jtis 返回——该 token 仍然活着，调用方有权知道。",key:"登出绝不假装成功：unrevoked 为空才算真正注销。"},
+  {f:"fastapi",t:"mysql",label:"audit: logout + commit"},
+ ]},
+{id:"password", name:"改密", icon:"🔒", method:"PUT", path:"/api/v1/users/me/password", color:"#60a5fa",
+ desc:"“改密即全端下线”的实现：不逐个拉黑 jti，而是给用户行上的 credential_version +1——所有旧 JWT 的版本声明瞬间失配，下一个请求即 401。",
+ deps:["登录 -- Bearer"], feeds:["登录 -- 改密后必须重新登录"],
+ lanes:["client","fastapi","authsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"PUT /users/me/password",detail:"Bearer 认证先行：验签 + jti 吊销名单 + 账户 ACTIVE + credential_version 匹配四连查。",key:"改密这个动作本身也要先证明“你是你”。",code:"interfaces/users/router.py:135"},
+  {f:"authsvc",t:"mysql",label:"校验当前密码 + 新密码规则",detail:"current_password bcrypt 校验；两次新密码输入须一致；新密码不得与旧相同；强度规则校验，任一不过 -> 400。",code:"application/auth/service.py:366"},
+  {f:"authsvc",t:"mysql",label:"update_password：hash 替换 + credential_version+1",detail:"同一行上原子完成。此后每次验签都会比对 token 里的 credential_version 声明与 DB 当前值。",key:"全端下线的机关：旧 access token 不用挨个拉黑，版本失配让它们集体作废。",code:"infrastructure/repositories/auth.py:101"},
+  {f:"fastapi",t:"mysql",label:"audit: password_change（同事务）"},
+  {f:"fastapi",t:"client",label:"204 + 清 refresh Cookie",detail:"浏览器侧的刷新通道同步拆除——新旧两代凭证一起断。"},
+ ]},
+{id:"upload", name:"上传", icon:"📤", method:"POST", path:"/api/v1/documents/upload", color:"#fbbf24",
+ desc:"写请求的样板：RBAC 管动作（document:write），副作用排序保证“先对象后行”，事件经事务性 Outbox 落库。",
+ deps:["登录 -- Bearer + document:write 权限"], feeds:["读文档/替换/删除 -- document_id 与基线 version","问答/MCP/评测 -- 可检索语料"],
+ lanes:["client","fastapi","docsvc","minio","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + multipart 文件"},
+  {f:"fastapi",t:"fastapi",label:"认证 + require_permission(document:write)",detail:"get_current_user -> 权限门；文件分块读取，内存有界。",key:"RBAC 拦“动作”：没权限直接 403，行级检查根本不执行。",code:"interfaces/documents/router.py:113"},
+  {f:"fastapi",t:"minio",label:"五重校验后 put_object",detail:"扩展名 / MIME / 魔数签名 / 大小 / zip 炸弹，全过才写对象。",key:"副作用排序：先写对象再建行；DB 回滚时补偿删除对象，杜绝孤儿。",code:"application/document/service.py:433"},
+  {f:"fastapi",t:"docsvc",label:"upload(ctx, bytes, visibility…)"},
+  {f:"docsvc",t:"mysql",label:"同事务：documents + document_acl + outbox(parse)",detail:"业务行、初始 ACL、parse 事件一个事务提交；dispatcher 稍后才投递。",key:"事务性 Outbox：业务与事件同生共死，DB/MQ 永不双写失衡。"},
+  {f:"docsvc",t:"mysql",label:"audit: upload（同事务）"},
+  {f:"fastapi",t:"client",label:"201 {document_id, PROCESSING}",detail:"同步返回到此为止；解析/向量化/建索引在后台管线继续（见数据流转视图）。"},
+ ]},
+{id:"list", name:"列表", icon:"📃", method:"GET", path:"/api/v1/documents", color:"#38bdf8",
+ desc:"读请求族谱的另一员：列表与单读共用同一个 accessible_document_ids 快照——“你看不到的东西不会出现在列表里”，存在性同样不泄露。",
+ deps:["登录","上传 -- 有文档可列"], feeds:["读文档 -- 从列表拿到 document_id"],
+ lanes:["client","fastapi","docsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"GET /documents?page&size",detail:"分页参数在路由层归一化（page/size 或 offset/limit 二选一）。"},
+  {f:"fastapi",t:"fastapi",label:"构建 SecurityContext 快照",detail:"accessible_document_ids 在上下文解析阶段一次算好，列表查询直接复用。",key:"与单读同源：不存在“列表一套权限、详情另一套”。"},
+  {f:"docsvc",t:"mysql",label:"list_for_principal",detail:"管理员直通全量；非 admin 按 accessible ∪ 我上传的 过滤后 SQL 分页。纯只读，无 commit。",key:"过滤在 SQL 层做——不是查回来再筛，页大小稳定、内存有界。",code:"application/document/service.py:1022"},
+  {f:"fastapi",t:"client",label:"200 [{document…}]"},
+ ]},
+{id:"get", name:"读文档", icon:"🔎", method:"GET", path:"/api/v1/documents/{id}", color:"#22d3ee",
+ desc:"读请求的样板：RBAC 只要求登录，行级 ACL 决定看得到哪一行；无权返回 404 而不是 403。",
+ deps:["登录","上传 -- 文档得先存在","改ACL -- accessible 集合由它决定"], feeds:[],
+ lanes:["client","fastapi","docsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + 文档 id"},
+  {f:"fastapi",t:"fastapi",label:"get_security_context",detail:"一次解析 roles/permissions/department + accessible_document_ids（ACL ∪ 公开，按租户过滤），冻结成不可变快照。",key:"边界解析一次，全链路只读——下游不重新发明身份。",code:"application/auth/service.py:387"},
+  {f:"fastapi",t:"docsvc",label:"get_for_principal(id, ctx)"},
+  {f:"docsvc",t:"mysql",label:"get_by_id"},
+  {f:"docsvc",t:"docsvc",label:"admin? tenant? ∈accessible ∪ 上传者?",detail:"管理员直通；否则校验租户 + 可读集合 + 上传者恒等式。",key:"无权返回 404 不返回 403——存在性不可探测。",code:"application/document/service.py:968"},
+  {f:"fastapi",t:"client",label:"200 + ETag(version) | 404",detail:"ETag 即业务版本号，支撑替换内容时的 If-Match 乐观并发。"},
+ ]},
+{id:"replace", name:"替换", icon:"🔄", method:"PUT", path:"/api/v1/documents/{id}/content", color:"#c084fc",
+ desc:"版本化文档的核心写路径：同一逻辑 id，产出新的不可变快照。side-by-side 构建 + 原子激活，更新期间检索零空窗。",
+ deps:["上传 -- 文档须已存在","读文档 -- If-Match 用当前 version"], feeds:["问答 -- 新语料原子生效"],
+ lanes:["client","fastapi","docsvc","minio","mysql","worker"],
+ steps:[
+  {f:"client",t:"fastapi",label:"PUT /{id}/content + If-Match",detail:"If-Match 必填（缺失 -> 428），值是 GET 时拿到的 ETag（逻辑版本号）。document:write 权限门先行。",key:"乐观并发：两人都基于 v3 修改，后提交者撞 409——静默丢更新不可能发生。",code:"interfaces/documents/router.py:241"},
+  {f:"docsvc",t:"mysql",label:"CAS 守卫三连",detail:"① 非 DELETED，且 admin 或 本人上传+同租户；② version == If-Match，否则 409；③ pending_version 必须为空，否则 409——已有构建在进行。",key:"同一时刻最多一个 pending 版本，双指针不被写乱。",code:"application/document/service.py:510"},
+  {f:"docsvc",t:"minio",label:"五重校验后写新对象",detail:"扩展名/MIME/魔数/大小/zip 炸弹再走一遍；SHA-256 与现役内容相同则幂等直接返回 changed=false，不造新版本。对象路径带 attempt id，并发写者互不覆盖。",key:"内容哈希是幂等锚点：重放同一份文件 = 无操作。"},
+  {f:"docsvc",t:"mysql",label:"同事务：vN+1 快照 + pending 指针 + outbox(parse)",detail:"stage_content_update 以 expected_version 做 DB 层 compare-and-swap 定胜负；落败方补偿删除自己刚传的对象，不留孤儿。",key:"DB CAS 是唯一的胜负裁判，MinIO 对象只是候选素材。",code:"application/document/service.py:600"},
+  {f:"worker",t:"milvus",label:"(后台) 构建完成后原子激活",detail:"parse→embed→index 管线跑完后，index 消费者 CAS 切换 active_version 指向新快照，并按 (doc_id, version) 清理旧版本节点。",key:"切换前旧版本继续服役——用户永远读到完整一致的某一版。"},
+  {f:"fastapi",t:"client",label:"200 {version, pending_version} + 新 ETag"},
+ ]},
+{id:"delete", name:"删除", icon:"🗑️", method:"DELETE", path:"/api/v1/documents/{id}", color:"#fb923c",
+ desc:"管理面写操作：软删除（状态 -> DELETED）+ 对象清除。非法状态迁移 409；存储删除失败会如实上抛，绝不静默吞掉。",
+ deps:["上传 -- 文档须已存在"], feeds:["问答 -- 语料随之下线"],
+ lanes:["client","fastapi","docsvc","minio","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"DELETE /documents/{id}",detail:"require_role(ADMIN) 角色门：删除是管理面动作，普通 document:write 不够。",key:"功能面用权限门、管理面用角色门——这里属于后者。",code:"interfaces/documents/router.py:305"},
+  {f:"docsvc",t:"mysql",label:"守卫式迁移 -> DELETED",detail:"仓库层守卫：对已 DELETED 的行再删是非法迁移 -> DocumentStatusError -> 409。软删除保留行，外键引用与审计不断链。",key:"先标记后删对象：DB 是权威状态机。",code:"application/document/service.py:1087"},
+  {f:"docsvc",t:"minio",label:"删除原始对象",detail:"行标记成功后再删 MinIO 对象；若存储删除失败，行保持 DELETED（对象成孤儿但已无引用、安全），异常上抛而非吞掉。",key:"顺序反了才危险：对象没了行还在 = 用户看得到却读不了。"},
+  {f:"fastapi",t:"mysql",label:"audit: delete（同事务）-> 204",key:"删除动作与审计同生共死。"},
+ ]},
+{id:"chat", name:"问答", icon:"💬", method:"POST", path:"/api/v1/chat/chat/stream", color:"#818cf8",
+ desc:"RAG 主链路：ownership 校验 -> 意图编排 -> 双路检索（ACL 预过滤下推）-> Context Guard 后生成 -> SSE 流式返回。",
+ deps:["登录","上传 -- 语料可检索","改ACL -- 可见集合"], feeds:["负反馈 -- message_id"],
+ lanes:["client","fastapi","lg","redis","milvus","mysql","rerank","llm"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + session_id + message"},
+  {f:"fastapi",t:"fastapi",label:"ctx + 会话 ownership",detail:"别人的会话一律 404（SessionNotFoundError 全局映射）。",key:"资源级 ownership 与行级 ACL 用同一个 404 契约。"},
+  {f:"fastapi",t:"lg",label:"state{user_id, acl_fingerprint, 快照}",detail:"SecurityContext 快照随 state 注入 LangGraph。"},
+  {f:"lg",t:"redis",label:"查答案缓存",detail:"键 = rag:cache:{版本}:{租户}:{ACL指纹}:{语料版本}:{策略}:{问题hash}。",key:"ACL 指纹进键：一个权限下写的缓存绝不喂给另一个权限。",code:"rag/cache.py"},
+  {f:"lg",t:"milvus",label:"dense：IN(accessible) + 版本 下推",detail:"document_id IN 可读集合 AND (doc, active_version) 组合过滤器下推进向量库。",key:"预过滤而非后过滤——连“结果数量变化”这个侧信道都掐掉。",code:"infrastructure/llamaindex/retriever.py:251"},
+  {f:"lg",t:"mysql",label:"BM25：SQL IN 同一集合",detail:"进程内 BM25 对 document_chunks 打分，同一套可读集合 SQL IN 下推。"},
+  {f:"lg",t:"rerank",label:"RRF 融合后精排",detail:"reranker 挂掉则降级保留融合序（degradation_events 计数）。"},
+  {f:"lg",t:"llm",label:"Context Guard 后生成",detail:"调用 GPT-4o 前，用快照对每篇将引用的文档再过一遍 ACL。",key:"宁可答不出，不可越权答——快照缺失 fail-closed 返回空。",code:"rag/nodes/answer_generation.py:48"},
+  {f:"lg",t:"client",label:"SSE 流式 + citations",detail:"答案逐 token 推送，引用与忠实度判定随 metadata 返回。"},
+  {f:"fastapi",t:"mysql",label:"消息落库 + 审计"},
+ ]},
+{id:"feedback", name:"负反馈", icon:"👎", method:"POST", path:"/api/v1/chat/messages/{id}/feedback", color:"#fb7185",
+ desc:"一条点踩如何变成治理工单：幂等记录 -> 归并缺口 -> 优先级排序，喂给自愈闭环。",
+ deps:["登录","问答 -- 得先有 message_id"], feeds:["上传 -- 缺口修复（替换文档内容）触发复评","分诊 -- 待办队列里的缺口工单"],
+ lanes:["client","fastapi","gapsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + sentiment=negative"},
+  {f:"fastapi",t:"fastapi",label:"消息 ownership（404 契约）",detail:"消息必须属于调用者的会话，否则 404。"},
+  {f:"fastapi",t:"gapsvc",label:"record_gap"},
+  {f:"gapsvc",t:"mysql",label:"occurrences 幂等行",detail:"(tenant_id, idempotency_key) 唯一约束。",key:"同一条反馈重放不会产生第二个缺口。",code:"application/knowledge_gap/service.py:76"},
+  {f:"gapsvc",t:"mysql",label:"归并或新建 gap + 优先级",detail:"NFKC + 字符 bigram 归并相似问题（中文无空格分词）；优先级 = 问题数 × 失败率 × 业务权重。",key:"归并不花一次 LLM 调用——反馈路径必须便宜。",code:"domain/knowledge_gap/entities.py:56"},
+  {f:"fastapi",t:"client",label:"{gap_created: true/false}"},
+ ]},
+{id:"triage", name:"缺口分诊", icon:"🩹", method:"POST", path:"/api/v1/gaps/{id}/triage", color:"#e879f9",
+ desc:"自愈闭环的人工环节：运营给缺口定业务权重、指派负责人、设 target_score 与 min_improvement。后续 /remediation 绑定修复文档并跑 BASELINE 基线，索引激活后自动复评。",
+ deps:["负反馈 -- 缺口已在待办队列"], feeds:["替换 -- 修复通常以替换内容落地","评测 -- 达标裁决用同一套指标"],
+ lanes:["client","fastapi","gapsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /gaps/{id}/triage",detail:"gap:write 权限门。body 携带 business_weight / category / assigned_to / target_score / min_improvement。",code:"interfaces/gaps/router.py:176"},
+  {f:"gapsvc",t:"mysql",label:"FOR UPDATE 锁定缺口行",detail:"两个运营同时处理同一缺口时，行锁把分诊串行化，后到者基于最新状态操作。",key:"人工协作也要防并发踩踏——锁在 DB 层，不在口头约定里。",code:"application/knowledge_gap/service.py:189"},
+  {f:"gapsvc",t:"mysql",label:"写入目标与归属",detail:"业务权重立即参与优先级公式重算（问题数 × 失败率 × 业务权重），待办队列随之重排。",key:"target_score 不是装饰：它是日后自动归档的硬性达标线。"},
+  {f:"gapsvc",t:"mysql",label:"状态推进 IN_PROGRESS",detail:"修复内容就绪后走 POST /remediation 绑定修复文档与 ground truth 并跑 BASELINE；索引激活自动触发 POST_REMEDIATION 复评。",key:"分诊只是定靶，验收交给指标。"},
+  {f:"fastapi",t:"client",label:"200 gap JSON"},
+ ]},
+{id:"evaluate", name:"触发评测", icon:"📊", method:"POST", path:"/api/v1/evaluation/run", color:"#fbbf24",
+ desc:"质量体检入口：对当前租户全部数据集重跑 RAG 并打分——检索指标 + 证据级指标 + LLM-judge 四维分，一次落一批 evaluation_records。",
+ deps:["上传 -- 语料可检索"], feeds:["分诊 -- 达标线与前后对比的依据"],
+ lanes:["client","fastapi","evalsvc","lg","llm","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST /evaluation/run",detail:"evaluation:run 权限门。ctx 的 user_id / tenant_id / acl_fingerprint 一并传入——评的是“这个权限视角下”的质量。",code:"interfaces/evaluation/router.py:116"},
+  {f:"evalsvc",t:"mysql",label:"装载数据集",detail:"按租户取至多 100 个数据集；ground truth 用 heading_path/页码等稳定定位符标注，重切分不失配。",key:"数据集内容有 SHA-256 指纹，进每次实验元数据——结果可复现。"},
+  {f:"evalsvc",t:"lg",label:"逐题重跑 RAG",detail:"每条数据集问题走与线上完全相同的检索+生成链路，拿回答案与引用。",key:"评测和生产的代码路径不分叉——测的就是你跑的那个系统。"},
+  {f:"evalsvc",t:"llm",label:"LLM-judge 四维评分",detail:"faithfulness / context_precision / answer_relevancy / completeness；单条 judge 失败记 NULL 而非 0。",key:"NULL 与 0 的区别：一次 429 限流不会被算成零分拖垮均值。"},
+  {f:"evalsvc",t:"mysql",label:"落 evaluation_records + 审计",detail:"recall@k / MRR / NDCG + 证据级指标 + judge 分一行落库；run_phase 标记 BASELINE 或 POST_REMEDIATION。",key:"run_phase 让缺口闭环能做严格的前后对比。"},
+  {f:"fastapi",t:"client",label:"200 {total, records[]}"},
+ ]},
+{id:"mcp", name:"MCP 工具调用", icon:"🛠️", method:"POST", path:"/api/v1/mcp/", color:"#a78bfa",
+ desc:"Agent 通道的请求样板：真实 ctx 传播进执行器，四道闸（身份/权限/审批/审计）在 executor 内强制，不靠工具自觉。",
+ deps:["登录 -- tool:execute 权限","上传 -- 部分工具操作文档"], feeds:["负反馈/改ACL -- resolve_knowledge_gap、update_document_acl 工具","审批 -- HIGH 风险工具挂起产生审批单"],
+ lanes:["client","fastapi","exec","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + {tool, parameters}"},
+  {f:"fastapi",t:"fastapi",label:"tool:execute 门禁 + ctx 传播",detail:"require_permission 通过后把真实 SecurityContext 传给 executor——绝不硬编码 mcp-user 身份。",code:"interfaces/mcp/router.py:97"},
+  {f:"exec",t:"exec",label:"身份门 -> 权限门",detail:"spec.required_permission 逐工具声明；无 ctx 且无 user_id 直接拒绝。",key:"鉴权是执行器的固定序列，不是各工具的自觉行为。",code:"agent/executor.py:142"},
+  {f:"exec",t:"mysql",label:"HIGH 风险查 tool_approvals",detail:"按 (tool, user, param_hash) 精确匹配；无记录=拒绝。",key:"审批防重放：批准“改文档A”不能用到文档B；admin 也不豁免；查库异常=拒绝。",code:"agent/executor.py:164"},
+  {f:"exec",t:"mysql",label:"单事务执行 + 同事务审计",detail:"一个 AsyncSession 里执行工具写 + 审计行；写工具审计失败=整体失败。",key:"“有写无审计是合规缺陷”——审计与写同生共死。"},
+  {f:"exec",t:"client",label:"ToolResult{data | error, retryable}"},
+ ]},
+{id:"acl", name:"改ACL", icon:"🛡️", method:"PUT", path:"/api/v1/documents/{id}/acl", color:"#f472b6",
+ desc:"管理面请求样板：角色门禁（ADMIN）+ 行级授权变更。只改 DB 不重建索引，下一请求可读集合即时变化。",
+ deps:["登录 -- 且必须是 ADMIN 角色"], feeds:["读文档/列表/问答 -- accessible 集合即时变化","审批 -- 批准后 update_document_acl 工具放行"],
+ lanes:["client","fastapi","docsvc","mysql"],
+ steps:[
+  {f:"client",t:"fastapi",label:"Bearer + ACL body"},
+  {f:"fastapi",t:"fastapi",label:"require_role(ADMIN)",detail:"非 ADMIN 直接 403，后面的行级逻辑根本不执行。",key:"管理面用角色门（你是不是管理员），功能面用权限门（你有没有这个能力）。"},
+  {f:"fastapi",t:"docsvc",label:"update_acl(ctx, doc_id, …)"},
+  {f:"docsvc",t:"mysql",label:"整体替换 document_acl 行",detail:"每行一个主体（部门/角色/用户三选一，Check 约束保证）。",key:"只改几行数据，索引零重建：判定锚定实时集合，Milvus 里的副本只是标签。",code:"application/document/service.py:1104"},
+  {f:"docsvc",t:"mysql",label:"audit: acl_change（同事务）"},
+  {f:"fastapi",t:"client",label:"{status: ok}",detail:"从下一个请求起，所有人的 accessible_document_ids 重新计算。"},
+ ]},
+{id:"approval", name:"HITL 审批", icon:"✅", method:"POST", path:"/api/v1/agent-approvals/{id}/decision", color:"#94a3b8",
+ desc:"Agent 的刹车由人踩下：管理员批准或拒绝一条 HIGH 风险操作审批单，裁决持久化之后才恢复被暂停的 LangGraph 执行。",
+ deps:["MCP -- HIGH 风险工具挂起产生审批单","登录 -- 且必须是 ADMIN 角色"], feeds:["问答 -- 结果答案写回原会话","改ACL -- 批准后 update_document_acl 才可执行"],
+ lanes:["client","fastapi","wfsvc","mysql","lg"],
+ steps:[
+  {f:"client",t:"fastapi",label:"POST …/decision {approve|reject}",detail:"_require_admin 门禁；申请人 ≠ 审批人的职责分离在 decide 内核验——自己发起的操作永远轮不到自己批。",key:"审批权只给 ADMIN，且与申请人强制分离。",code:"interfaces/agent_approvals/router.py:108"},
+  {f:"wfsvc",t:"mysql",label:"FOR UPDATE 决策 + 五态迁移",detail:"行锁保证同一审批单不会被两个人同时批复；非 PENDING 状态再决策 -> 409；拒绝必须填理由。",key:"并发双批在锁层面就不可能发生。",code:"application/agent/workflow_service.py:103"},
+  {f:"wfsvc",t:"mysql",label:"param_hash 完整性校验",detail:"payload 里的 param_hash 与参数重算值比对（sha256(排序后的参数 JSON)），不一致 -> 整体回滚 + 409。",key:"等待期间审批单不可被调包：批的还是当初那件事。"},
+  {f:"wfsvc",t:"mysql",label:"tool_approvals 记录 allow/deny + 审计，commit",detail:"批准即发放 (tool_name, requester, param_hash) 三元组凭证——只能被重放到完全相同的操作；审计行与决策同事务。",key:"先持久化人的裁决再恢复外部工作流：中途崩溃也不丢判决。"},
+  {f:"lg",t:"client",label:"resume_after_approval 恢复执行",detail:"批准 -> 暂停的图继续跑完高风险步骤；拒绝 -> “未执行任何变更”作为答案写回会话消息并 finish(COMPLETED)；恢复失败标 FAILED 可追溯。",key:"拒绝也是一等公民结局：闭环记录，而非静默丢弃。"},
+ ]},
+];
+
+const REQLINKS = [
+ {f:"register",t:"login",label:"凭据就绪"},
+ {f:"login",t:"refresh",label:"refresh cookie"},
+ {f:"login",t:"logout",label:"access + refresh"},
+ {f:"login",t:"password",label:"Bearer token"},
+ {f:"password",t:"login",label:"credential_version 失配，重新登录"},
+ {f:"password",t:"refresh",label:"旧 refresh 一并失效"},
+ {f:"login",t:"upload",label:"Bearer token"},
+ {f:"login",t:"list",label:"Bearer token"},
+ {f:"login",t:"get",label:"Bearer token"},
+ {f:"login",t:"chat",label:"Bearer token"},
+ {f:"login",t:"feedback",label:"Bearer token"},
+ {f:"login",t:"mcp",label:"Bearer token"},
+ {f:"login",t:"acl",label:"Bearer token"},
+ {f:"upload",t:"list",label:"document 行"},
+ {f:"upload",t:"get",label:"document_id"},
+ {f:"upload",t:"chat",label:"可检索语料"},
+ {f:"upload",t:"mcp",label:"document_id"},
+ {f:"upload",t:"evaluate",label:"可检索语料"},
+ {f:"upload",t:"replace",label:"document_id + version(ETag)"},
+ {f:"upload",t:"delete",label:"document_id"},
+ {f:"replace",t:"chat",label:"新语料原子激活"},
+ {f:"delete",t:"chat",label:"语料随之下线"},
+ {f:"acl",t:"list",label:"accessible 集合"},
+ {f:"acl",t:"get",label:"accessible 集合"},
+ {f:"acl",t:"chat",label:"accessible 集合"},
+ {f:"chat",t:"feedback",label:"message_id"},
+ {f:"feedback",t:"triage",label:"待分诊缺口"},
+ {f:"feedback",t:"upload",label:"缺口修复（替换内容）"},
+ {f:"triage",t:"evaluate",label:"达标裁决指标"},
+ {f:"mcp",t:"feedback",label:"resolve_knowledge_gap 工具"},
+ {f:"mcp",t:"acl",label:"update_document_acl 工具"},
+ {f:"mcp",t:"approval",label:"HIGH 风险挂起等审批"},
+ {f:"approval",t:"chat",label:"结果答案写回会话"},
+ {f:"approval",t:"acl",label:"批准后可执行改 ACL"},
+];
+
+const LANE_DEFS = {
+ client:{name:"Client",icon:"🖥️"}, fastapi:{name:"FastAPI 网关",icon:"🚪"},
+ authsvc:{name:"AuthService",icon:"🔐"}, docsvc:{name:"DocumentService",icon:"📄"},
+ gapsvc:{name:"GapService",icon:"🩹"}, exec:{name:"ToolExecutor",icon:"🛠️"},
+ wfsvc:{name:"审批工作流",icon:"⚖️"}, evalsvc:{name:"EvaluationService",icon:"📊"},
+ worker:{name:"Worker 消费者",icon:"⚙️"},
+ lg:{name:"LangGraph",icon:"🕸️"}, mysql:{name:"MySQL",icon:"🐬"},
+ redis:{name:"Redis",icon:"⚡"}, minio:{name:"MinIO",icon:"🪣"},
+ milvus:{name:"Milvus",icon:"🧮"}, rerank:{name:"Reranker",icon:"🎯"}, llm:{name:"GPT-4o",icon:"🤖"},
+};
+const REQMAP = Object.fromEntries(REQUESTS.map(r=>[r.id,r]));
+
+/* 请求 pill 按钮按 REQUESTS 动态生成（新增请求无需改 HTML） */
+const reqPillWrap=document.getElementById("reqPills");
+REQUESTS.forEach((r,i)=>{
+  const b=document.createElement("button");
+  b.className="pill reqpill"+(i===0?" active":"");
+  b.dataset.r=i;
+  b.innerHTML=`${r.icon} ${r.name}`;
+  reqPillWrap.appendChild(b);
+});
+
+/* ================================================================
+   渲染引擎
+================================================================ */
+const svg = document.getElementById("svg");
+const NS = "http://www.w3.org/2000/svg";
+const CARD_W = 230;
+let view = "er";
+let vb = {x:0, y:0, w:2120, h:1250};
+let selected = null;
+let curScenario = 0, curStep = -1, playing = false, playTimer = null;
+
+const TMAP = Object.fromEntries(TABLES.map(t=>[t.id,t]));
+function cardH(t){ return 34 + t.cols.length*21 + 10; }
+function rect(t){ return {x:t.x, y:t.y, w:CARD_W, h:cardH(t)}; }
+
+function borderPoint(r, tx, ty){
+  const cx=r.x+r.w/2, cy=r.y+r.h/2;
+  const dx=tx-cx, dy=ty-cy;
+  if(dx===0&&dy===0) return {x:cx,y:cy};
+  const sx=(r.w/2)/Math.abs(dx||1e-9), sy=(r.h/2)/Math.abs(dy||1e-9);
+  const s=Math.min(sx,sy);
+  return {x:cx+dx*s, y:cy+dy*s};
+}
+function edgePath(r1, r2, bend){
+  const c1={x:r1.x+r1.w/2,y:r1.y+r1.h/2}, c2={x:r2.x+r2.w/2,y:r2.y+r2.h/2};
+  const a=borderPoint(r1,c2.x,c2.y), b=borderPoint(r2,c1.x,c1.y);
+  const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+  const dx=b.x-a.x, dy=b.y-a.y;
+  const len=Math.hypot(dx,dy)||1;
+  const nx=-dy/len, ny=dx/len;
+  const k=bend||0;
+  return {d:`M ${a.x} ${a.y} Q ${mx+nx*k} ${my+ny*k} ${b.x} ${b.y}`, mid:{x:mx+nx*k*0.9,y:my+ny*k*0.9}};
+}
+function el(tag, attrs, parent){
+  const e=document.createElementNS(NS,tag);
+  for(const k in attrs) e.setAttribute(k,attrs[k]);
+  if(parent) parent.appendChild(e);
+  return e;
+}
+function applyViewBox(){ svg.setAttribute("viewBox",`${vb.x} ${vb.y} ${vb.w} ${vb.h}`); }
+
+/* ---------------- ER 视图 ---------------- */
+function renderER(){
+  svg.innerHTML="";
+  applyViewBox();
+  // 分组框
+  for(const g of GROUPS){
+    const rs=g.members.map(id=>rect(TMAP[id]));
+    const x0=Math.min(...rs.map(r=>r.x))-24, y0=Math.min(...rs.map(r=>r.y))-46;
+    const x1=Math.max(...rs.map(r=>r.x+r.w))+24, y1=Math.max(...rs.map(r=>r.y+r.h))+22;
+    el("rect",{x:x0,y:y0,width:x1-x0,height:y1-y0,class:"gframe",fill:"rgba(255,255,255,.02)"},svg);
+    const t=el("text",{x:x0+16,y:y0+26,class:"gtitle"},svg);
+    t.textContent=g.name; t.style.fill=DOMAINS[g.domain].color+"99";
+  }
+  // 边
+  const edgeEls=[];
+  EDGES.forEach((e,i)=>{
+    if(e.f===e.t){ // 自引用环
+      const r=rect(TMAP[e.f]);
+      const g=el("g",{class:"edge"},svg);
+      const p=el("path",{d:`M ${r.x+r.w} ${r.y+60} C ${r.x+r.w+64} ${r.y+30}, ${r.x+r.w+64} ${r.y+120}, ${r.x+r.w} ${r.y+120}`},g);
+      const lab=el("text",{x:r.x+r.w+70,y:r.y+92,class:"elabel"},svg);
+      lab.textContent=e.c;
+      edgeEls.push({e,g,lab}); return;
+    }
+    const r1=rect(TMAP[e.f]), r2=rect(TMAP[e.t]);
+    const bend=((i%3)-1)*46;
+    const {d,mid}=edgePath(r1,r2,bend);
+    const g=el("g",{class:"edge"+(e.type==="logical"?" logical":"")},svg);
+    el("path",{d},g);
+    const lab=el("text",{x:mid.x,y:mid.y,class:"elabel","text-anchor":"middle"},svg);
+    lab.textContent=e.c;
+    edgeEls.push({e,g,lab});
+  });
+  // 卡片（foreignObject）
+  for(const t of TABLES){
+    const r=rect(t);
+    const fo=el("foreignObject",{x:r.x,y:r.y,width:r.w,height:r.h},svg);
+    const div=document.createElement("div");
+    div.setAttribute("xmlns","http://www.w3.org/1999/xhtml");
+    div.className="tcard"; div.dataset.id=t.id;
+    div.style.setProperty("--dc",DOMAINS[t.domain].color);
+    div.innerHTML=`<div class="th"><span class="dot"></span>${t.id}</div><div class="cols">`+
+      t.cols.map(c=>{
+        let key="";
+        if(c[2]){ for(const k of c[2].split("·")){ const kk=k.trim(); if(kk.startsWith("PK"))key+='<span class="k pk">PK</span>'; else if(kk.startsWith("FK"))key+='<span class="k fk">FK</span>'; else if(kk.startsWith("UK"))key+='<span class="k uk">UK</span>'; } }
+        return `<div class="c">${key}<span class="nm">${c[0]}</span><span class="ty">${c[1]}</span></div>`;
+      }).join("")+`</div>`;
+    div.addEventListener("click",ev=>{ev.stopPropagation(); selectTable(t.id);});
+    fo.appendChild(div);
+  }
+  svg._edges=edgeEls;
+  applySelection();
+}
+
+function selectTable(id){
+  selected = (selected===id)? null : id;
+  applySelection();
+  renderPanel();
+}
+function applySelection(){
+  const cards=svg.querySelectorAll(".tcard");
+  cards.forEach(c=>{
+    c.classList.remove("selected","related","dimmed");
+    if(!selected) return;
+    if(c.dataset.id===selected) c.classList.add("selected");
+    else {
+      const rel=EDGES.some(e=>(e.f===selected&&e.t===c.dataset.id)||(e.t===selected&&e.f===c.dataset.id));
+      c.classList.add(rel?"related":"dimmed");
+    }
+  });
+  (svg._edges||[]).forEach(({e,g,lab})=>{
+    g.classList.remove("active","dimmed"); lab.classList.remove("active","dimmed");
+    if(!selected){ return; }
+    if(e.f===selected||e.t===selected){ g.classList.add("active"); lab.classList.add("active"); }
+    else { g.classList.add("dimmed"); lab.classList.add("dimmed"); }
+  });
+}
+
+/* ---------------- 流转视图 ---------------- */
+let flowPaths={};
+function flowRect(n){ return {x:n.x,y:n.y,w:172,h:64}; }
+function renderFlow(){
+  svg.innerHTML="";
+  applyViewBox();
+  flowPaths={};
+  const sc=SCENARIOS[curScenario];
+  const usedNodes=new Set(); sc.steps.forEach(s=>{usedNodes.add(s.f);usedNodes.add(s.t);});
+  // 边
+  sc.steps.forEach((s,i)=>{
+    const n1=FLOW_NODES[s.f], n2=FLOW_NODES[s.t];
+    const bend=((i%2)?42:-42)+((i%3)*10);
+    const {d,mid}=edgePath(flowRect(n1),flowRect(n2),bend);
+    const g=el("g",{class:"fedge",id:"fe"+i},svg);
+    el("path",{d},g);
+    flowPaths[i]={d,mid};
+    const bg=el("g",{class:"fbadge",id:"fb"+i},svg);
+    el("circle",{cx:mid.x,cy:mid.y,r:11},bg);
+    const tx=el("text",{x:mid.x,y:mid.y+4,"text-anchor":"middle"},bg);
+    tx.textContent=i+1;
+  });
+  // 节点
+  for(const id in FLOW_NODES){
+    const n=FLOW_NODES[id]; const r=flowRect(n);
+    const g=el("g",{class:"fnode"+(usedNodes.has(id)?"":" dimmed"),id:"fn_"+id},svg);
+    g.style.setProperty("--fc",n.color);
+    el("rect",{x:r.x,y:r.y,width:r.w,height:r.h,class:"body",rx:14},g);
+    const ic=el("text",{x:r.x+16,y:r.y+30,class:"ficon"},g); ic.textContent=n.icon;
+    const nm=el("text",{x:r.x+46,y:r.y+27,class:"fname"},g); nm.textContent=n.name;
+    const sb=el("text",{x:r.x+46,y:r.y+46,class:"fsub"},g); sb.textContent=n.sub;
+    g.addEventListener("click",()=>{showFlowNode(id);});
+  }
+  // 播放圆点
+  const dot=el("circle",{id:"dot",r:6,cx:-50,cy:-50},svg);
+  updateFlowStep();
+}
+function updateFlowStep(){
+  const sc=SCENARIOS[curScenario];
+  sc.steps.forEach((s,i)=>{
+    const g=document.getElementById("fe"+i), b=document.getElementById("fb"+i);
+    if(!g) return;
+    g.classList.remove("current","done"); b.classList.remove("dimmed");
+    if(curStep>=0){ if(i<curStep){g.classList.add("done");b.classList.add("dimmed");} else if(i===curStep){g.classList.add("current");} }
+  });
+  for(const id in FLOW_NODES){
+    const g=document.getElementById("fn_"+id); if(!g) continue;
+    g.classList.remove("active");
+  }
+  const card=document.getElementById("stepCard");
+  if(curStep<0){ card.style.display="none"; return; }
+  const s=sc.steps[curStep];
+  const a=document.getElementById("fn_"+s.f), b=document.getElementById("fn_"+s.t);
+  if(a)a.classList.add("active"); if(b)b.classList.add("active");
+  card.style.display="block";
+  card.innerHTML=`
+    <div class="stitle"><span class="snum">${curStep+1}</span>${FLOW_NODES[s.f].name} → ${FLOW_NODES[s.t].name}　<span style="color:#7c8bb0;font-weight:400;font-size:12.5px">${s.label}</span></div>
+    <div class="sdetail">${s.detail}</div>
+    <div class="skey">💡 ${s.key}</div>
+    ${s.code?`<div class="scode">📎 ${s.code}</div>`:""}
+    <div class="sbtns">
+      <button class="pill" onclick="stepMove(-1)">← 上一步</button>
+      <button class="pill" onclick="stepMove(1)">下一步 →</button>
+      <div class="progress"><i style="width:${((curStep+1)/sc.steps.length*100).toFixed(1)}%"></i></div>
+      <span style="font-size:11px;color:#4a5878">${curStep+1} / ${sc.steps.length}</span>
+    </div>`;
+  animateDot(flowPaths[curStep].d);
+}
+function stepMove(d){
+  const n=SCENARIOS[curScenario].steps.length;
+  curStep=Math.min(Math.max(curStep+d,0),n-1);
+  updateFlowStep();
+}
+window.stepMove=stepMove;
+let dotRAF=null;
+function animateDot(d){
+  const dot=document.getElementById("dot"); if(!dot) return;
+  if(dotRAF) cancelAnimationFrame(dotRAF);
+  const tmp=el("path",{d,fill:"none",stroke:"none"},svg);
+  const L=tmp.getTotalLength();
+  const t0=performance.now(), dur=900;
+  function tick(now){
+    const p=Math.min((now-t0)/dur,1);
+    const ease=1-Math.pow(1-p,3);
+    const pt=tmp.getPointAtLength(L*ease);
+    dot.setAttribute("cx",pt.x); dot.setAttribute("cy",pt.y);
+    if(p<1) dotRAF=requestAnimationFrame(tick);
+  }
+  dotRAF=requestAnimationFrame(tick);
+  setTimeout(()=>tmp.remove(),dur+100);
+}
+function togglePlay(){
+  playing=!playing;
+  document.getElementById("playBtn").textContent=playing?"⏸ 暂停":"▶ 播放导览";
+  if(playing){
+    if(curStep<0){curStep=0;updateFlowStep();}
+    playTimer=setInterval(()=>{
+      const n=SCENARIOS[curScenario].steps.length;
+      if(curStep>=n-1){ togglePlay(); return; }
+      curStep++; updateFlowStep();
+    },2600);
+  } else if(playTimer){ clearInterval(playTimer); playTimer=null; }
+}
+
+/* ---------------- 面板 ---------------- */
+function renderPanel(){
+  const p=document.getElementById("panel");
+  if(view==="req"){ p.innerHTML=reqPanelHTML(); return; }
+  if(view==="flow"){ p.innerHTML=flowPanelHTML(); return; }
+  if(!selected){
+    p.innerHTML=`<h2>🗺️ 探索指南</h2>
+      <div class="pdesc">点击任意表卡片查看字段、设计要点与源码位置；连线会自动高亮。<br><br>按领域快速建立心智模型：</div>
+      <h3>领域图例</h3><div class="legend">${Object.entries(DOMAINS).map(([k,d])=>`<span class="lchip" onclick="jumpDomain('${k}')"><i style="background:${d.color}"></i>${d.name}</span>`).join("")}</div>
+      <h3>读图三板斧</h3>
+      <div class="ppoint">① <b>RBAC 链</b>：users → user_roles → roles → role_permissions → permissions，回答“你能做什么动作”（失败 403）。</div>
+      <div class="ppoint">② <b>ACL 链</b>：document_acl 挂在 documents 上，三个 FK 分别指向 departments / roles / users，回答“你能读哪份文件”（失败 404）。</div>
+      <div class="ppoint">③ <b>版本链</b>：documents → document_versions → document_chunks（带 document_version），回答“更新期间用户读到什么”（永远是激活版本）。</div>
+      <h3>试试点击</h3>
+      <div class="ppoint">👉 <b>document_acl</b>：行级鉴权的心脏<br>👉 <b>document_outbox</b>：事务性 Outbox<br>👉 <b>knowledge_gaps</b>：Agent 自改进闭环</div>`;
+    return;
+  }
+  const t=TMAP[selected], d=DOMAINS[t.domain];
+  const rels=EDGES.filter(e=>e.f===t.id||e.t===t.id);
+  p.innerHTML=`<h2><span class="pdomain" style="background:${d.color}22;color:${d.color}">${d.name}</span></h2>
+    <h2 style="margin-top:8px">${t.id}</h2>
+    <div class="pdesc">${t.desc}</div>
+    <h3>字段（${t.cols.length}）</h3>
+    <table class="ptable">${t.cols.map(c=>`<tr><td>${c[0]}${c[2]?` <span style="color:#fbbf24;font-size:10px">${c[2]}</span>`:""}</td><td>${c[1]}</td></tr>`).join("")}</table>
+    <h3>设计要点</h3>
+    ${t.points.map(x=>`<div class="ppoint">${x}</div>`).join("")}
+    <h3>关系（${rels.length}）</h3>
+    ${rels.map(e=>{const other=e.f===t.id?e.t:e.f;return `<div class="prel" onclick="selectTable('${other}')"><span>${t.id}</span><span class="arr">${e.f===t.id?"→":"←"}</span><span style="color:#fff">${other}</span><code>${e.c}</code></div>`;}).join("")}
+    <h3>源码定位</h3>
+    <div class="pcode">src/copilot/infrastructure/database/${t.code}</div>`;
+}
+function jumpDomain(k){
+  const g=GROUPS.find(g=>g.domain===k); if(!g) return;
+  const rs=g.members.map(id=>rect(TMAP[id]));
+  const x0=Math.min(...rs.map(r=>r.x))-60, y0=Math.min(...rs.map(r=>r.y))-90;
+  const x1=Math.max(...rs.map(r=>r.x+r.w))+60, y1=Math.max(...rs.map(r=>r.y+r.h))+60;
+  vb={x:x0,y:y0,w:x1-x0,h:y1-y0}; fitToWrap(); applyViewBox();
+}
+window.jumpDomain=jumpDomain; window.selectTable=selectTable;
+function flowPanelHTML(){
+  const sc=SCENARIOS[curScenario];
+  return `<h2>🔀 ${sc.name}</h2>
+   <div class="pdesc">${sc.desc}。共 ${sc.steps.length} 步——点「▶ 播放导览」自动走一遍，或点边上的序号徽章逐步探索。</div>
+   <h3>本场景出场组件</h3>
+   <div class="legend">${[...new Set(sc.steps.flatMap(s=>[s.f,s.t]))].map(id=>`<span class="lchip"><i style="background:${FLOW_NODES[id].color}"></i>${FLOW_NODES[id].name}</span>`).join("")}</div>
+   <h3>步骤速览</h3>
+   ${sc.steps.map((s,i)=>`<div class="prel" onclick="gotoStep(${i})"><span class="arr">${i+1}</span><span>${FLOW_NODES[s.f].name} → ${FLOW_NODES[s.t].name}</span></div>`).join("")}`;
+}
+function gotoStep(i){ curStep=i; updateFlowStep(); }
+window.gotoStep=gotoStep;
+function showFlowNode(id){
+  const n=FLOW_NODES[id];
+  document.getElementById("panel").innerHTML=`<h2>${n.icon} ${n.name}</h2>
+   <div class="pdesc" style="margin-top:6px">${n.sub}</div>
+   <h3>职责</h3><div class="ppoint">${n.desc}</div>
+   <h3>参与场景</h3>
+   ${SCENARIOS.map((s,si)=>{const cnt=s.steps.filter(x=>x.f===id||x.t===id).length;return cnt?`<div class="ppoint">${s.name}：${cnt} 步</div>`:"";}).join("")}`;
+}
+
+/* ---------------- 请求生命周期视图 ---------------- */
+let reqSub="seq", curReq=0, reqStep=-1, reqPlaying=false, reqTimer=null;
+
+function reqArrowDefs(){
+  const defs=el("defs",{},svg);
+  for(const [id,color] of [["arrowG","#66779e"],["arrowP","#f472b6"]]){
+    const mk=el("marker",{id,viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:7,markerHeight:7,orient:"auto-start-reverse"},defs);
+    el("path",{d:"M0,0 L10,5 L0,10 z",fill:color},mk);
+  }
+}
+function renderReq(){
+  svg.innerHTML="";
+  reqArrowDefs();
+  if(reqSub==="seq") renderReqSeq(); else renderReqRel();
+}
+function renderReqSeq(){
+  const R=REQUESTS[curReq];
+  const lanes=R.lanes.map(id=>({id,...LANE_DEFS[id]}));
+  const n=lanes.length, spacing=n>=7?168:(n>=5?190:215), laneW=156;
+  const xs=lanes.map((_,i)=>70+i*spacing+laneW/2);
+  const steps=R.steps;
+  const totalW=140+n*spacing, bottomY=150+steps.length*64+16, totalH=bottomY+34;
+  vb={x:0,y:0,w:Math.max(totalW,980),h:Math.max(totalH,620)};
+  fitToWrap(); applyViewBox();
+  lanes.forEach((ln,i)=>{
+    const g=el("g",{},svg);
+    const r=el("rect",{x:xs[i]-laneW/2,y:36,width:laneW,height:48,class:"actor",rx:12},g);
+    r.style.stroke=R.color+"88";
+    const ic=el("text",{x:xs[i]-laneW/2+16,y:68,class:"ficon"},g); ic.textContent=ln.icon;
+    const nm=el("text",{x:xs[i]-laneW/2+44,y:58,class:"aname"},g); nm.textContent=ln.name;
+    el("line",{x1:xs[i],y1:84,x2:xs[i],y2:bottomY,class:"lifeline"},g);
+  });
+  steps.forEach((s,k)=>{
+    const y=150+k*64;
+    const x1=xs[lanes.findIndex(l=>l.id===s.f)], x2=xs[lanes.findIndex(l=>l.id===s.t)];
+    const g=el("g",{id:"rm"+k},svg);
+    let d, lx, ly, anchor="middle", bx, by;
+    if(s.f===s.t){
+      d=`M ${x1+4} ${y-10} h 40 a 6 6 0 0 1 6 6 v 16 a 6 6 0 0 1 -6 6 h -40`;
+      lx=x1+60; ly=y+7; anchor="start"; bx=x1+62; by=y+24;
+    } else {
+      d=`M ${x1} ${y} L ${x2} ${y}`;
+      lx=(x1+x2)/2; ly=y-8; bx=(x1+x2)/2; by=y+19;
+    }
+    const p=el("path",{d,class:"msg"},g);
+    const lab=el("text",{x:lx,y:ly,class:"mlabel","text-anchor":anchor},g);
+    lab.textContent=s.label;
+    const bg=el("g",{class:"sbadge"},g);
+    el("circle",{cx:bx,cy:by,r:10},bg);
+    const bt=el("text",{x:bx,y:by+3.5,"text-anchor":"middle"},bg); bt.textContent=k+1;
+    g._d=d;
+  });
+  const dot=el("circle",{id:"dot",r:6,cx:-50,cy:-50},svg);
+  updateReqStep();
+}
+function updateReqStep(){
+  const R=REQUESTS[curReq];
+  R.steps.forEach((s,k)=>{
+    const g=document.getElementById("rm"+k); if(!g) return;
+    const p=g.querySelector(".msg"), lab=g.querySelector(".mlabel");
+    p.classList.remove("past","current"); lab.classList.remove("current");
+    if(reqStep<0) return;
+    if(k<reqStep) p.classList.add("past");
+    else if(k===reqStep){ p.classList.add("current"); lab.classList.add("current"); }
+  });
+  const card=document.getElementById("stepCard");
+  if(reqStep<0){ card.style.display="none"; return; }
+  const s=R.steps[reqStep];
+  const ln=id=>LANE_DEFS[id].name;
+  card.style.display="block";
+  card.innerHTML=`
+    <div class="stitle"><span class="snum">${reqStep+1}</span>${ln(s.f)} ${s.f===s.t?"（自环）":"-> "+ln(s.t)}　<span style="color:#7c8bb0;font-weight:400;font-size:12.5px">${s.label}</span></div>
+    <div class="sdetail">${s.detail||""}</div>
+    ${s.key?`<div class="skey">💡 ${s.key}</div>`:""}
+    ${s.code?`<div class="scode">📎 ${s.code}</div>`:""}
+    <div class="sbtns">
+      <button class="pill" onclick="reqStepMove(-1)">← 上一步</button>
+      <button class="pill" onclick="reqStepMove(1)">下一步 -></button>
+      <div class="progress"><i style="width:${((reqStep+1)/R.steps.length*100).toFixed(1)}%"></i></div>
+      <span style="font-size:11px;color:#4a5878">${reqStep+1} / ${R.steps.length}</span>
+    </div>`;
+  const g=document.getElementById("rm"+reqStep);
+  if(g) animateDot(g._d);
+}
+function reqStepMove(d){
+  const n=REQUESTS[curReq].steps.length;
+  reqStep=Math.min(Math.max(reqStep+d,0),n-1);
+  updateReqStep();
+}
+window.reqStepMove=reqStepMove;
+function gotoReqStep(i){ reqStep=i; updateReqStep(); }
+window.gotoReqStep=gotoReqStep;
+function jumpReq(id){
+  const i=REQUESTS.findIndex(r=>r.id===id); if(i<0) return;
+  curReq=i; reqSub="seq"; reqStep=-1;
+  document.querySelectorAll(".reqpill").forEach(b=>b.classList.toggle("active",+b.dataset.r===i));
+  document.querySelectorAll(".reqsub").forEach(b=>b.classList.toggle("active",b.dataset.sub==="seq"));
+  renderReq(); renderPanel();
+}
+window.jumpReq=jumpReq;
+function toggleReqPlay(){
+  reqPlaying=!reqPlaying;
+  document.getElementById("reqPlayBtn").textContent=reqPlaying?"⏸ 暂停":"▶ 播放";
+  if(reqPlaying){
+    if(reqStep<0){ reqStep=0; updateReqStep(); }
+    reqTimer=setInterval(()=>{
+      const n=REQUESTS[curReq].steps.length;
+      if(reqStep>=n-1){ toggleReqPlay(); return; }
+      reqStep++; updateReqStep();
+    },2600);
+  } else if(reqTimer){ clearInterval(reqTimer); reqTimer=null; }
+}
+function renderReqRel(){
+  const N=REQUESTS.length, cx=1100, cy=600, rx=640, ry=480;
+  const pos=REQUESTS.map((r,i)=>{
+    const a=-Math.PI/2+i*2*Math.PI/N;
+    return {x:cx+rx*Math.cos(a),y:cy+ry*Math.sin(a)};
+  });
+  const rects=REQUESTS.map((r,i)=>({x:pos[i].x-110,y:pos[i].y-28,w:220,h:56}));
+  vb={x:250,y:0,w:1700,h:1240}; fitToWrap(); applyViewBox();
+  const t=el("text",{x:cx,y:cy-10,class:"gtitle","text-anchor":"middle"},svg);
+  t.textContent="请求之间的关系"; t.style.fill="#8b9cf9"; t.style.fontSize="17px";
+  const t2=el("text",{x:cx,y:cy+18,"text-anchor":"middle"},svg);
+  t2.textContent="点击节点 -> 查看该请求的完整时序"; t2.style.fill="#4a5878"; t2.style.fontSize="12px";
+  REQLINKS.forEach((e,i)=>{
+    const a=rects[REQUESTS.findIndex(r=>r.id===e.f)], b=rects[REQUESTS.findIndex(r=>r.id===e.t)];
+    const bend=((i%3)-1)*60;
+    const {d,mid}=edgePath(a,b,bend);
+    const g=el("g",{class:"redge"},svg);
+    el("path",{d,fill:"none",stroke:"#31406e","stroke-width":1.7,"marker-end":"url(#arrowG)"},g);
+    const lab=el("text",{x:mid.x,y:mid.y,"text-anchor":"middle"},g);
+    lab.textContent=e.label;
+  });
+  REQUESTS.forEach((r,i)=>{
+    const g=el("g",{class:"reqnode"},svg);
+    el("rect",{x:rects[i].x,y:rects[i].y,width:rects[i].w,height:rects[i].h,class:"body",rx:13},g).style.stroke=r.color+"99";
+    const ic=el("text",{x:rects[i].x+14,y:rects[i].y+34,class:"ficon"},g); ic.textContent=r.icon;
+    const nm=el("text",{x:rects[i].x+44,y:rects[i].y+25,class:"rname"},g); nm.textContent=r.name;
+    const sb=el("text",{x:rects[i].x+42,y:rects[i].y+43,class:"rsub"},g); sb.textContent=r.method+" "+r.path.replace("/api/v1","");
+    if(sb.textContent.length>27) sb.style.fontSize="8.5px";
+    g.addEventListener("click",()=>jumpReq(r.id));
+  });
+}
+function reqPanelHTML(){
+  const R=REQUESTS[curReq];
+  return `<h2>${R.icon} ${R.name} <span class="pdomain" style="background:${R.color}22;color:${R.color}">${R.method} ${R.path}</span></h2>
+   <div class="pdesc" style="margin-top:6px">${R.desc}</div>
+   <h3>依赖（它需要谁先发生）</h3>
+   ${R.deps.length?R.deps.map(d=>`<div class="ppoint">⬅️ ${d}</div>`).join(""):'<div class="ppoint">无前置依赖（公开端点或完全独立）</div>'}
+   <h3>产出（它给谁供了什么）</h3>
+   ${R.feeds.length?R.feeds.map(d=>`<div class="ppoint">➡️ ${d}</div>`).join(""):'<div class="ppoint">无下游消费方</div>'}
+   <h3>时序步骤（${R.steps.length}）</h3>
+   ${reqSub==="seq"?R.steps.map((s,i)=>`<div class="prel" onclick="gotoReqStep(${i})"><span class="arr">${i+1}</span><span>${s.label}</span></div>`).join(""):'<div class="ppoint">切到「⏱ 时序图」子视图查看步骤</div>'}
+   <h3>关联请求</h3>
+   ${REQLINKS.filter(e=>e.f===R.id||e.t===R.id).map(e=>{const other=e.f===R.id?e.t:e.f;return `<div class="prel" onclick="jumpReq('${other}')"><span style="color:#fff">${R.name}</span><span class="arr">${e.f===R.id?"->":"←"}</span><span style="color:#fff">${REQMAP[other].name}</span><code>${e.label}</code></div>`;}).join("")}`;
+}
+
+/* ---------------- 视图切换 / 平移缩放 ---------------- */
+function fitToWrap(){
+  const wrap=document.getElementById("canvasWrap");
+  const ar=wrap.clientWidth/wrap.clientHeight;
+  const tar=vb.w/vb.h;
+  if(ar>tar) vb.w=vb.h*ar; else vb.h=vb.w/ar;
+}
+function switchView(v){
+  view=v;
+  document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.view===v));
+  document.getElementById("erTools").style.display=v==="er"?"":"none";
+  document.getElementById("flowTools").style.display=v==="flow"?"":"none";
+  document.getElementById("reqTools").style.display=v==="req"?"":"none";
+  if(playing) togglePlay();
+  if(reqPlaying) toggleReqPlay();
+  if(v==="er"){ vb={x:0,y:0,w:2120,h:1250}; fitToWrap(); renderER(); }
+  else if(v==="req"){ reqStep=-1; renderReq(); }
+  else { vb={x:0,y:0,w:1620,h:1000}; fitToWrap(); curStep=-1; renderFlow(); }
+  renderPanel();
+}
+document.querySelectorAll(".tab").forEach(b=>b.addEventListener("click",()=>switchView(b.dataset.view)));
+document.querySelectorAll(".scenario").forEach(b=>b.addEventListener("click",()=>{
+  document.querySelectorAll(".scenario").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  if(playing) togglePlay();
+  curScenario=+b.dataset.s; curStep=-1; renderFlow(); renderPanel();
+}));
+document.getElementById("playBtn").addEventListener("click",togglePlay);
+document.getElementById("reqPlayBtn").addEventListener("click",()=>{ if(reqSub!=="seq")return; toggleReqPlay(); });
+document.querySelectorAll(".reqpill").forEach(b=>b.addEventListener("click",()=>{
+  document.querySelectorAll(".reqpill").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  if(reqPlaying) toggleReqPlay();
+  curReq=+b.dataset.r; reqStep=-1;
+  reqSub="seq";
+  document.querySelectorAll(".reqsub").forEach(x=>x.classList.toggle("active",x.dataset.sub==="seq"));
+  renderReq(); renderPanel();
+}));
+document.querySelectorAll(".reqsub").forEach(b=>b.addEventListener("click",()=>{
+  document.querySelectorAll(".reqsub").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  if(reqPlaying) toggleReqPlay();
+  reqSub=b.dataset.sub; reqStep=-1; renderReq(); renderPanel();
+}));
+document.getElementById("fitBtn").addEventListener("click",()=>{vb={x:0,y:0,w:2120,h:1250};fitToWrap();applyViewBox();});
+document.getElementById("resetBtn").addEventListener("click",()=>{selected=null;applySelection();renderPanel();vb={x:0,y:0,w:2120,h:1250};fitToWrap();applyViewBox();});
+document.getElementById("search").addEventListener("input",e=>{
+  const q=e.target.value.trim().toLowerCase();
+  svg.querySelectorAll(".tcard").forEach(c=>{
+    const t=TMAP[c.dataset.id];
+    const hit=q&& (t.id.toLowerCase().includes(q)||t.cols.some(col=>col[0].toLowerCase().includes(q)));
+    c.classList.toggle("hit",!!hit);
+  });
+});
+/* 平移缩放 */
+let panning=false, ps=null;
+svg.addEventListener("pointerdown",e=>{ if(e.target.closest(".tcard")||e.target.closest(".fnode"))return; panning=true; ps={x:e.clientX,y:e.clientY,vx:vb.x,vy:vb.y}; svg.classList.add("panning"); svg.setPointerCapture(e.pointerId); });
+svg.addEventListener("pointermove",e=>{ if(!panning)return; const wrap=document.getElementById("canvasWrap"); const sx=vb.w/wrap.clientWidth; vb.x=ps.vx-(e.clientX-ps.x)*sx; vb.y=ps.vy-(e.clientY-ps.y)*sx; applyViewBox(); });
+svg.addEventListener("pointerup",()=>{panning=false;svg.classList.remove("panning");});
+svg.addEventListener("wheel",e=>{ e.preventDefault(); const k=e.deltaY>0?1.12:0.89; const wrap=document.getElementById("canvasWrap"); const r=wrap.getBoundingClientRect(); const mx=vb.x+(e.clientX-r.left)/r.width*vb.w, my=vb.y+(e.clientY-r.top)/r.height*vb.h; const nw=Math.min(Math.max(vb.w*k,300),4200), nh=vb.h*(nw/vb.w); vb.x=mx-(mx-vb.x)*(nw/vb.w); vb.y=my-(my-vb.y)*(nw/vb.w); vb.w=nw; vb.h=nh; applyViewBox(); },{passive:false});
+svg.addEventListener("click",e=>{ if(view==="er"&&!e.target.closest(".tcard")){selected=null;applySelection();renderPanel();} });
+document.addEventListener("keydown",e=>{ if(e.key==="Escape"){selected=null;applySelection();renderPanel();} if(view==="flow"&&curStep>=0){ if(e.key==="ArrowRight")stepMove(1); if(e.key==="ArrowLeft")stepMove(-1);} if(view==="req"&&reqSub==="seq"&&reqStep>=0){ if(e.key==="ArrowRight")reqStepMove(1); if(e.key==="ArrowLeft")reqStepMove(-1);} });
+window.addEventListener("resize",()=>{fitToWrap();applyViewBox();});
+
+/* 启动 */
+fitToWrap();
+renderER();
+renderPanel();
+</script>
+</body>
+</html>

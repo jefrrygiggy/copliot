@@ -31,52 +31,82 @@ def sample_dataset() -> EvaluationDatasetModel:
         id=str(uuid4()),
         question="What is the reimbursement process?",
         ground_truth="Submit via form",
-        expected_documents=[{"id": "doc1"}, {"id": "doc2"}],
+        # Document keys (filename stems) — the offline golden-dataset contract;
+        # chunk ids are unstable across reindexing and not accepted.
+        expected_documents=["doc1", "doc2"],
     )
 
 
 class TestMetricCalculations:
-    """Test the metric calculation helper methods directly."""
+    """Test the metric calculation helper methods directly.
+
+    Retrieval metrics are document-level: retrieved chunk dicts are collapsed
+    to document keys via the ``filename`` stem, and ground truth is a list of
+    those keys (same as tests/evaluation/datasets/*.jsonl).
+    """
 
     def test_calc_recall_full_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc1"}, {"id": "doc2"}]
-        expected = [{"id": "doc1"}, {"id": "doc2"}]
+        retrieved = [{"filename": "doc1.txt"}, {"filename": "doc2.md"}]
+        expected = ["doc1", "doc2"]
         assert service._calc_recall(retrieved, expected) == 1.0
 
     def test_calc_recall_partial_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc1"}, {"id": "doc3"}]
-        expected = [{"id": "doc1"}, {"id": "doc2"}]
+        retrieved = [{"filename": "doc1.txt"}, {"filename": "doc3.txt"}]
+        expected = ["doc1", "doc2"]
         assert service._calc_recall(retrieved, expected) == 0.5
 
     def test_calc_recall_no_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc3"}]
-        expected = [{"id": "doc1"}]
+        retrieved = [{"filename": "doc3.txt"}]
+        expected = ["doc1"]
         assert service._calc_recall(retrieved, expected) == 0.0
 
+    def test_calc_recall_dedupes_chunks_of_same_document(self, service: EvaluationService) -> None:
+        # Two chunks of doc1 then one of doc2: doc-level recall must see both
+        # documents, not count doc1 twice.
+        retrieved = [
+            {"filename": "doc1.txt"},
+            {"filename": "doc1.txt"},
+            {"filename": "doc2.txt"},
+        ]
+        expected = ["doc1", "doc2"]
+        assert service._calc_recall(retrieved, expected) == 1.0
+
     def test_calc_recall_empty_expected(self, service: EvaluationService) -> None:
-        assert service._calc_recall([{"id": "doc1"}], []) == 0.0
+        assert service._calc_recall([{"filename": "doc1.txt"}], []) == 0.0
 
     def test_calc_mrr_first_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc1"}, {"id": "doc2"}]
-        expected = [{"id": "doc1"}]
+        retrieved = [{"filename": "doc1.txt"}, {"filename": "doc2.txt"}]
+        expected = ["doc1"]
         assert service._calc_mrr(retrieved, expected) == 1.0
 
     def test_calc_mrr_second_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc3"}, {"id": "doc1"}]
-        expected = [{"id": "doc1"}]
+        # doc3's chunk ranks first, but the first *relevant* document is doc1.
+        retrieved = [{"filename": "doc3.txt"}, {"filename": "doc1.txt"}]
+        expected = ["doc1"]
         assert service._calc_mrr(retrieved, expected) == 0.5
 
     def test_calc_mrr_no_match(self, service: EvaluationService) -> None:
-        retrieved = [{"id": "doc3"}]
-        expected = [{"id": "doc1"}]
+        retrieved = [{"filename": "doc3.txt"}]
+        expected = ["doc1"]
         assert service._calc_mrr(retrieved, expected) == 0.0
 
     def test_calc_context_precision(self, service: EvaluationService) -> None:
-        retrieved = [{"score": 0.9}, {"score": 0.8}, {"score": 0.7}]
-        assert service._calc_context_precision(retrieved, "q") == pytest.approx(0.8)
+        # 0-1 proxy: fraction of top-5 chunks sharing jieba terms with the
+        # question (NOT the old backend-scale raw-score mean).
+        retrieved = [
+            {"content": "年假申请需要提前一周"},
+            {"content": "年假审批由主管负责"},
+            {"content": "完全无关的食堂菜单"},
+        ]
+        result = service._calc_context_precision(retrieved, "年假怎么申请")
+        assert 0.0 < result < 1.0  # 2 of 3 chunks on-topic
+
+    def test_calc_context_precision_all_on_topic(self, service: EvaluationService) -> None:
+        retrieved = [{"content": "年假申请流程"}, {"content": "年假天数规定"}]
+        assert service._calc_context_precision(retrieved, "年假申请") == 1.0
 
     def test_calc_context_precision_empty(self, service: EvaluationService) -> None:
-        assert service._calc_context_precision([], "q") == 0.0
+        assert service._calc_context_precision([], "年假申请") == 0.0
 
     def test_calc_answer_relevancy_overlap(self, service: EvaluationService) -> None:
         answer = "Submit via form for travel"
@@ -200,19 +230,26 @@ class TestLLMJudge:
         mock_invoke.return_value = JudgeResult(score=0.8, reasoning="test")
         judge = LLMJudge()
         results = await judge.judge_all("q", "a", "gt", [{"content": "c"}])
-        assert len(results) == 4
+        assert len(results) == 5
         assert "faithfulness" in results
         assert "answer_relevancy" in results
         assert "completeness" in results
         assert "context_precision" in results
-        assert mock_invoke.call_count == 4
+        assert "answer_correctness" in results
+        assert mock_invoke.call_count == 5
 
     @patch("copilot.application.evaluation.llm_judge.LLMJudge._invoke_judge")
     async def test_judge_legacy_interface(self, mock_invoke: AsyncMock) -> None:
         mock_invoke.return_value = JudgeResult(score=0.7, reasoning="ok")
         judge = LLMJudge()
         scores = await judge.judge("q", "a", "gt", [{"content": "c"}])
-        assert set(scores.keys()) == {"faithfulness", "answer_relevancy", "completeness", "context_precision"}
+        assert set(scores.keys()) == {
+            "faithfulness",
+            "answer_relevancy",
+            "completeness",
+            "context_precision",
+            "answer_correctness",
+        }
         assert all(v == 0.7 for v in scores.values())
 
 
@@ -241,4 +278,5 @@ class TestFallbackScores:
         assert "answer_relevancy" in scores
         assert "completeness" in scores
         assert "context_precision" in scores
+        assert "answer_correctness" in scores
         assert scores["faithfulness"] == 0.8

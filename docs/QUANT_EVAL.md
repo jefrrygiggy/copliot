@@ -4,6 +4,23 @@
 执行同口径回归。策略档位只是可选运行参数，评测的核心是判断一次解析、切片、检索、Prompt
 或工作流修改是否带来可复现提升，并定位发生回退的业务类别和证据类型。
 
+## 0. 数据血缘与可声明边界
+
+| 层级 | 数据集 | 当前状态 | 可用于 |
+|------|--------|----------|--------|
+| 项目端到端集 | `golden_dataset.jsonl`，35 题 | 仓库内维护的业务回归标签；尚无独立业务专家逐条复核记录 | 文档级检索、答案、拒答和端到端回归 |
+| 项目切片专项集 | `chunking_dataset.jsonl`，26 题 | 仓库内维护的稳定证据定位；尚无独立复核记录 | 段落/列表/表格/标题/PDF 版式的证据级回归 |
+| 公开主基准 | Hugging Face `mteb/T2Retrieval` 完整语料库 + 固定 100-query/qrels 抽样 | 公开检索任务；运行时锁定 revision 与 seed | Dense/BM25/Hybrid/Reranker 在该项目基准上的检索结论 |
+| 公开冒烟集 | Hugging Face `mteb/T2Reranking` 候选池 | 每查询已给定候选文档，不是全库检索 | 快速验证模型/API/评分代码链路 |
+
+`generate_demo_documents.py` 只生成确定性演示语料，`seed_demo.py` 只把已检入的问题和标签导入数据库；
+两者都不生成、人工复核或证明 qrels。因此当前 35 + 26 题应称为**项目维护的业务回归集**，
+不能对外表述为“61 条人工金标准”，更不能表述为“100 条人工标注”。需要在逐题独立复核并保存审核记录后，
+才能升级该口径。
+
+**严禁当作实测数据**：演示 seed 结果、`--dry-run` 输出、合成 `judged.json`、未记录 dataset/model/git
+provenance 的看板值，以及与当前三档实现不同口径的历史 demo 报告。
+
 ## 1. 测试目标
 
 - **版本对照**：相同输入下比较 Baseline 与 Candidate 的指标 Delta
@@ -33,13 +50,17 @@
 | C 校验层 | `verification_verdict` | `answer_verification` 模块 | 否 |
 | | `grounded_ratio` | 句子级接地比例 | 否 |
 | | `hallucination_flags` | 幻觉实体数 | 否 |
-| | `citation_coverage` | `[N]` 引用覆盖率 | 否 |
+| | `citation_coverage` | 带 `[N]` 的答案 claim/句子比例 | 否 |
+| | `citation_validity` | 引用编号可解析到实际 post-ACL 来源的比例 | 否 |
+| | `citation_correctness` | 被引用 claim 由其指定来源支持的比例 | 否 |
+| | `citation_completeness` | 全部 claim 中被有效且正确引用的比例 | 否 |
 | D 性能成本 | `latency_ms` (p50/p95) | 单调时钟计时 | 否 |
 | | `token_usage` | `count_tokens` | 否 |
 
 > **三套检索指标的关系**：`keyword_recall/precision` 是低成本关键词代理；
 > `recall@5 / mrr@5 / ndcg@5 / precision@5` 是 **doc-level 标准 IR 指标**，依赖 golden_dataset 的
-> `expected_documents` 人工标注；`evidence_*` 使用稳定证据定位，专门比较不同切片方案。
+> `expected_documents` 项目回归标签；`evidence_*` 使用稳定证据定位，专门比较不同切片方案。
+> 当前这两类标签都未有独立人工金标准审核记录。
 > 文档级命中可能在两套切片上同时饱和，只有证据级指标能区分标题丢失、表格截断和上下文噪声。
 >
 > **`retrieval_score_avg` ≠ `context_precision`（命名澄清）**：前者是 top-5 检索片段**原始 score 的均值**，
@@ -63,16 +84,17 @@
 | `mrr@5` | `1 / rank`(首个相关文档) | 平均倒数排名；top-5 内无相关记 0 |
 | `ndcg@5` | `dcg / idcg`，discount `1/log2(rank+1)` | 折损累计增益；理想排序为 idcg |
 
-**真值标注**（`golden_dataset.jsonl` 的 `expected_documents` 字段）：
+**项目回归标签**（`golden_dataset.jsonl` 的 `expected_documents` 字段）：
 - 文档键 = 文件名 stem，必须与检索片段 `filename` 一致（如 `company_handbook` / `onboarding_guide` / `rag_tech_guide`）。
 - 33/35 题有真值；eval-019、eval-020 是 out-of-scope（知识库不覆盖），`expected_documents=[]`，被 `aggregate_slice` 排除在 IR 均值之外（避免拖低分数）。
 - 真值优先标注权威专业制度。例如账号、密码和设备问题以 `it_service_catalog` 为真值，报销与差旅以 `expense_travel_policy` 为真值，休假以 `leave_attendance_policy` 为真值；避免“命中专业制度却被旧总册真值判错”。
 - `quant_eval.py` 在每个切片的 `experiment.dataset` 中记录数据集 SHA-256、题数和完整 case ID 列表，前后对比必须三者一致。
 - `rag_tech_guide` 为纯 distractor（0 题期望），用于检验检索器区分相关/不相关文档的能力。
 
-**ablation 开关**：`HYBRID_RETRIEVAL_ENABLED`（默认 `true`）。生产恒为 hybrid（Milvus 稠密 + MySQL 语料上的进程内 BM25，RRF 融合）；
-置 `false` 时 retriever 退化为 dense-only（仅 Milvus、原始余弦排序、无 BM25 leg、无 RRF），专用于量化 ablation——
-测量 hybrid+RRF 相对纯向量检索的 IR 增益，为 "为什么用 hybrid" 提供数据支撑。该 flag 不得在生产环境置 false。
+**业务检索消融**：`scripts/business_retrieval_ablation.py` 在评测调用边界显式选择
+Dense-only、BM25-only、Hybrid+RRF、Hybrid+RRF+Rerank；无需修改全局设置，生产调用仍遵守
+`HYBRID_RETRIEVAL_ENABLED=true` 的 Hybrid 契约。产物同时报告相对共同 baseline 与相邻阶段的逐题配对 CI，
+从而分别回答“融合是否优于单路”和“Rerank 的边际贡献是否超过噪声”。
 
 ### A3. 证据级切片评测
 
@@ -107,6 +129,9 @@ TopK、ACL和冷缓存后比较。报告中的 `retrieval_evidence` 只统计带
 | context_precision (gen, LLM 裁判) | 0.75 | 0.55 |
 | grounded_ratio | 0.70 | 0.50 |
 | citation_coverage | 0.60 | 0.40 |
+| citation_validity | 1.00 | 0.95 |
+| citation_correctness | 0.80 | 0.60 |
+| citation_completeness | 0.60 | 0.40 |
 | evidence_recall@5 | 0.85 | 0.70 |
 | evidence_precision@5 | 0.60 | 0.40 |
 | evidence_text_coverage@5 | 0.80 | 0.60 |
@@ -128,6 +153,88 @@ TopK、ACL和冷缓存后比较。报告中的 `retrieval_evidence` 只统计带
 - 发布前：再按当前三档运行配置复测，检查是否存在局部档位回退；档位不是主报告维度。
 - 切片改造：同一原始文档建立两个独立语料版本，禁止覆盖 Baseline 后再比较。
 
+### 3.1 项目一次量化的主流程
+
+一次量化的统计单位是独立 **query/topic**，不是策略均值。Baseline 和 Candidate 必须使用相同数据集 SHA、
+完整 case ID 集、语料、ACL 和缓存政策；允许变化的只有本次实验明确声明的代码、模型或检索参数。
+先保存 Baseline 原始切片，再实施改动并保存 Candidate，禁止用 Candidate 覆盖 Baseline 后“回忆”旧数值。
+
+```powershell
+$run = "runs/20260826-rerank/e2e"
+
+# 修改前；建议在干净提交上运行。--require-cold 会创建独立答案缓存作用域并校验零命中。
+.venv\Scripts\python.exe scripts\quant_eval.py `
+  --strategy standard --experiment-label baseline --require-cold `
+  --dataset tests/evaluation/datasets/golden_dataset.jsonl `
+  --out "$run/baseline.json"
+
+# 实施并提交单一改动后，以完全相同命令采集 Candidate。
+.venv\Scripts\python.exe scripts\quant_eval.py `
+  --strategy standard --experiment-label candidate --require-cold `
+  --dataset tests/evaluation/datasets/golden_dataset.jsonl `
+  --out "$run/candidate.json"
+
+# 统一 Judge、合并、重聚合和 paired bootstrap；--judge 会产生真实 LLM 调用成本。
+.venv\Scripts\python.exe scripts\project_quant.py `
+  --run-dir $run --baseline baseline --candidate candidate --judge `
+  --bootstrap-samples 5000 --bootstrap-seed 42
+```
+
+切片专项集使用同样流程，但放在独立的 `runs/<实验>/chunk/` 目录并把 `--dataset` 换成
+`chunking_dataset.jsonl`。两个数据集不能混在一次 paired bootstrap 中；文档级/端到端结论来自 e2e bundle，
+证据级结论来自 chunk bundle。最终应同时引用两个 `comparison.json`，而不是把不同题集的均值相减。
+
+每个 bundle 固定生成：
+
+- `report.md`：分层绝对指标、逐题配对 Delta、95% CI、胜/负/平和类别/格式分解；
+- `comparison.json`：数据集、生成/Embedding/Rerank/Judge 模型、Git SHA/dirty、缓存政策、检索与切片参数，以及机器可读的统计判定；
+- `summary.csv`：按实验和业务类别展开的宽表；
+- `judged.json`：Judge 模型元数据、逐题四维分数与理由（仅 `--judge` 时生成）。
+
+硬性可比性规则：数据集 SHA 不同、case ID 集不同、重复 case ID 或无共同 query 时返回码为 2；
+缓存命中的 query 仍可参与质量指标，但从延迟与 Token 的配对样本中剔除。每个指标按 query 对齐，重采样
+5000 次并计算 `candidate - baseline` 的 95% percentile CI；存在同义改写、错别字等变体时，为它们设置相同
+`topic_id`，`--bootstrap-unit auto` 会先求 topic 内均值再按 topic 重采样，避免伪增大样本量。CI 跨 0 只能标记为“不确定”，CI 完全位于
+有利方向才标记“改善”。统计显著不等于业务显著，发布时仍需声明最小有意义差值和不可回退护栏。
+
+### 3.2 公开基准口径
+
+1. **主结论取 `mteb/T2Retrieval` 完整语料库运行**：在 118,605 份文档上全库检索，并使用
+   seed=42 确定性抽取的 100 个 query 及其 qrels。这是项目 sampled benchmark，禁止写成官方
+   MTEB 提交或全查询分数。固定 dataset revision、split、seed、文本清洗、Top-K、RRF k、rerank
+   候选窗口和模型版本。
+2. **同口径比较四组**：`Dense-only`、`BM25-only`、`Hybrid+RRF`、`Hybrid+RRF+Qwen3-Rerank`。
+   公开报告至少给出 `nDCG@10`，并另给项目简历需要的 `Recall@5` 与 `MRR@5`。
+3. **`mteb/T2Reranking` 只是 candidate-pool 冒烟**：它能验证候选集内排序和远程模型调用，但没有测“从整个语料库
+   召回候选”，不得替代 T2Retrieval 主基准或伪装为官方榜单成绩。
+4. **公开集只支撑检索声明**：它不支撑本项目的 Faithfulness、答案正确率、无答案拒答、ACL 泄露率和
+   端到端延迟。这些必须继续用项目业务回归集和实际服务链路评测。
+
+Candidate-pool 冒烟命令：
+
+```powershell
+.venv\Scripts\python.exe scripts\hf_t2_reranking_eval.py --limit 100
+```
+
+其产物必须保留
+`evaluation_scope=candidate_pool_smoke_not_official_full_corpus_mteb`；简历检索数字只能从 T2Retrieval
+全库报告或已完成独立人工审核的项目集报告中提取。
+
+T2Retrieval 完整语料库 + 100-query 抽样正式命令：
+
+```powershell
+.venv\Scripts\python.exe scripts\hf_t2_retrieval_eval.py `
+  --query-count 100 `
+  --seed 42 `
+  --max-doc-chars 1600 `
+  --metric-k 5 `
+  --secondary-metric-k 10 `
+  --output runs/public_eval/t2-retrieval-20260817T123858Z.json
+```
+
+本次四策略指标、paired bootstrap CI、配置和哈希登记见
+[`docs/evaluation-results/T2_RETRIEVAL.md`](evaluation-results/T2_RETRIEVAL.md)。
+
 ## 4. 工具链
 
 | 文件 | 作用 |
@@ -135,16 +242,21 @@ TopK、ACL和冷缓存后比较。报告中的 `retrieval_evidence` 只统计带
 | `src/copilot/application/evaluation/metrics.py` | 文档级、生成、验证、性能指标聚合 |
 | `src/copilot/application/evaluation/chunk_metrics.py` | 证据级检索和 Chunk 结构健康指标 |
 | `src/copilot/application/evaluation/llm_judge.py` | LLM-as-judge 4 维裁判 + `judge_metadata()` 裁判模型溯源（P1-3）+ `JUDGE_PROMPT_VERSION` |
-| `scripts/quant_eval.py` | 单切片执行器：asyncio 并发、直连 `engine.query`、输出 JSON；每切片写 `experiment` 元数据（P1-4）。CLI: `--strategy/--categories/--concurrency/--out/--dry-run/--all-strategies` |
+| `scripts/quant_eval.py` | 单切片执行器：asyncio 并发、直连 `engine.query`、输出 JSON；`--experiment-label` 分离策略与实验身份，`--require-cold` 校验零缓存命中，每切片写完整 `experiment` 元数据 |
 | `scripts/quant_judge_run.py` | 跑 LLMJudge → `judged.json`：写 `judge_meta` 头（裁判模型/provider/base_url/temperature/prompt_version/judged_at）+ 每题 `reasoning`（P1-3） |
 | `scripts/quant_judge_merge.py` | 把 judge 分数合并回 slice JSON，写 `judge_meta` 到切片顶层 + `record.judge.reasoning`，重算 summary；兼容旧 `judged.json` |
-| `scripts/quant_report.py` | 聚合多 slice JSON → Markdown 报告 + `summary.csv`；第 1 节展示实验与裁判元数据（Provenance）；`--reaggregate` 从 records 重算 summary；`--refresh-golden-truth <jsonl>` 可把历史检索结果按新版真值重新标注后再聚合 |
+| `scripts/quant_report.py` | 聚合 slice JSON → Markdown + CSV + 可选 `comparison.json`；支持 `--pair`、bootstrap seed/次数、可比性检查和 `--strict-pair` |
+| `scripts/project_quant.py` | 项目 Baseline/Candidate 收口命令：可选真实 Judge，合并、重聚合、paired bootstrap，并固定产出三件套 |
+| `scripts/business_retrieval_ablation.py` | 业务集四阶段检索消融、query/topic paired bootstrap、真实后端门禁与可重算统计产物 |
 | `tests/unit/test_quant_metrics.py` | metrics 单测 |
 | `tests/unit/test_llm_judge.py` | LLMJudge + `judge_metadata()` 单测（含裁判模型分支） |
 | `tests/unit/test_quant_judge_merge.py` | merge 单测：judge_meta/reasoning 落盘 + 旧格式后向兼容 |
 | `tests/unit/test_quant_eval_metadata.py` | `_experiment_metadata` / `_git_provenance` 单测 |
-| `tests/evaluation/datasets/golden_dataset.jsonl` | 35 题金标准（已对齐 demo_data 星汉科技及专业制度） |
-| `tests/evaluation/datasets/chunking_dataset.jsonl` | 结构化切片专项证据集 |
+| `tests/evaluation/datasets/golden_dataset.jsonl` | 35 题项目业务回归集（未独立人工金标准复核） |
+| `tests/evaluation/datasets/chunking_dataset.jsonl` | 26 题结构化切片证据回归集（未独立复核） |
+| `scripts/hf_t2_reranking_eval.py` | T2Reranking 候选池冒烟；非 T2Retrieval 全库主基准 |
+| `scripts/hf_t2_retrieval_eval.py` | T2Retrieval 完整 118,605 文档语料库 + seed 42 的 100-query 抽样评测 |
+| `docs/evaluation-results/T2_RETRIEVAL.md` | 可追踪的公开基准结果、CI、配置、哈希与限制登记 |
 
 ### 为什么直连 engine 而非 HTTP
 
@@ -156,15 +268,18 @@ TopK、ACL和冷缓存后比较。报告中的 `retrieval_evidence` 只统计带
 
 ## 5. 多 Agent 并行编排（Workflow）
 
-3 阶段 / 13 subagent：
+本节是多策略发布前扩展形态；日常项目改动默认使用 §3.1 的单配置 Baseline/Candidate 流程，
+不要把不同策略的横向均值排序冒充为某次代码优化的因果证据。
+
+3 阶段 / 7 subagent（当前 3 档）：
 
 ```
-Phase 1: Run (6 agents 并行, 按策略分片)
+Phase 1: Run (3 agents 并行, 按策略分片)
   每个 agent → uv run python scripts/quant_eval.py --strategy X --out runs/<ts>/X.json
   收集: answer / sources(含content) / latency / token / verification / keyword 指标
         │ (pipeline 跟随, 无 barrier — 快策略不等慢策略)
         ▼
-Phase 2: Judge (6 agents 并行, 每策略一个)
+Phase 2: Judge (3 agents 并行, 每策略一个)
   每个 judge-agent 读 slice JSON → 对每题 4 维 LLM-as-judge
   用 subagent 自身 Claude 智能判 (评 mimo 生成的答案, 避免自评偏差)
         │
@@ -176,7 +291,7 @@ Phase 3: Synthesize (1 agent)
 
 ### 关键设计
 
-- **pipeline 无 barrier**：策略 A 跑完立即进 judge，不等策略 F（deep_research 慢不阻塞 fast_faq）
+- **pipeline 无 barrier**：某策略跑完立即进 judge，deep_research 不阻塞 fast_faq/standard
 - **Claude 当裁判**：judge 用更强模型评 mimo，避免"自己评自己"的偏差
 - **校验层纳入报告**：`answer_verification` 的 verdict/grounded_ratio/citation_coverage 首次作为量化指标
 
@@ -185,7 +300,8 @@ Phase 3: Synthesize (1 agent)
 ### 前置条件
 
 - [ ] Docker infra 健康：postgres / redis / milvus / rabbitmq / minio 全部 Up
-- [ ] demo_data 三份文档已上传 + parse → embed → index 全链路跑通
+- [ ] 运行项目业务回归时，与当前 35 + 26 题对应的固定语料已完成 parse → embed → index，且语料版本已记录
+- [ ] 运行公开基准时，记录 Hugging Face dataset revision、split、query/corpus/qrel 数量和完整配置
 - [ ] `.env`：mimo API key 有效、DashScope API key 有效（`EMBEDDING_PROVIDER=dashscope` + `RERANK_PROVIDER=dashscope`）
 - [ ] `uv sync` 虚拟环境可用
 
@@ -222,17 +338,23 @@ runs/<timestamp>/
 └── report.md              # 量化报告
 ```
 
+项目 Baseline/Candidate 主流程的目录改为 `baseline.json / candidate.json / judged.json /
+comparison.json / summary.csv / report.md`；其中 `comparison.json` 是 CI 或简历数字审计的主入口。
+
 ## 7. 报告格式
 
-`report.md` 含 7 节：
+`report.md` 含 10 节：
 
 1. **实验与裁判元数据（Provenance）** - 每切片 git_sha / dirty / 生成模型 / embedding / rerank / 裁判模型 / 运行时间；dirty=是 或裁判模型为空提示不可复现
-2. **策略对比矩阵** — 6 策略 × 8 关键指标均值表（含 ✅/⚠️/❌ 达标标记）
-3. **检索质量（标准 IR 指标）** ― doc-level Recall@5 / MRR@5 / NDCG@5 / Precision@5 + 带真值题数
-4. **性能与成本** — 题数 / p50 / p95 / max 延迟 / token 总量 / 每题 token
-5. **校验层分布** — pass / warn / fail / none 计数 + pass_rate + 接地/引用/幻觉
-6. **类别分解** — 每策略 × 每类别的召回/忠实/完整
-7. **结论与建议** — 质量最优 / 延迟最低 / 成本最低 / 未达标项
+2. **Baseline vs Candidate 配对检验** — 逐题 Delta、95% CI、胜/负/平、改善/回退/不确定
+3. **分层指标绝对值** — 关键质量 gate，未跑 Judge 时明确显示“未评审”而非伪 0
+4. **文档级 IR** ― Recall@5 / MRR@5 / NDCG@5 / Precision@5 + 带真值题数
+5. **证据级检索** — Evidence Recall/Precision/MRR/Text Coverage@5
+6. **性能与成本** — 冷请求 p50/p95/max 和 Token；缓存命中单独剔除
+7. **引用与接地校验** — pass/warn/fail、grounded ratio、citation coverage、幻觉实体
+8. **类别分解** — 每实验 × 每类别的召回/忠实/完整
+9. **文档类型分解** — TXT/Markdown/DOCX/PDF 的局部回退
+10. **结论与建议** — 只根据 paired CI 给出改善、回退或证据不足，不用单次总体均值宣布优化
 
 ## 8. 单进程轻量形态（备选）
 
@@ -266,7 +388,10 @@ uv run python scripts/quant_report.py --inputs "runs/20260707/*.json" --out runs
 每切片顶层新增 `experiment`：
 ```json
 {
+  "label": "candidate",
   "git_sha": "3e2707dd...", "git_dirty": true,
+  "dataset": {"sha256": "...", "case_count": 35, "case_ids": ["eval-001"]},
+  "cache": {"policy": "require_cold", "answer_cache_scope": "quant-eval-...", "hits": 0, "misses": 35},
   "ran_at": "2026-07-13T12:55:55+00:00",
   "rag_config": {"strategy": "standard", "rag_engine": "...", "hybrid_retrieval_enabled": true,
                  "rrf_k": 60.0, "similarity_top_k": 20, "rerank_top_k": 20, "chunk_size": 400, "chunk_overlap": 60},
@@ -278,7 +403,7 @@ uv run python scripts/quant_report.py --inputs "runs/20260707/*.json" --out runs
 - `git_sha`/`git_dirty`：`git rev-parse HEAD` + `git status --porcelain`；非 git 仓库降级为 `sha="unknown", dirty=true`（保守视为不可复现）。`dirty=true` 表示有未提交改动，sha 单独不足以复现该 run。
 - 生成模型与裁判模型分离记录：`experiment.model_versions` 是**产出答案**的模型（LLM/embedding/rerank）；裁判模型在 `judge_meta`（judge 后跑、不同模型）。
 
-**报告可见**：`quant_report.py` 第 1 节"实验与裁判元数据（Provenance）"表格展示每切片 `git_sha / dirty / 生成模型 / embedding / rerank / 裁判模型 / 运行时间`；旧切片（无 `experiment`）显示 `-`（未知），不误标为"否/unknown"。
+**报告可见**：`quant_report.py` 第 1 节"实验与裁判元数据（Provenance）"表格展示每切片 `experiment_label / strategy / git_sha / dirty / 生成模型 / embedding / rerank / 裁判模型 / 缓存政策 / 运行时间`；`comparison.json` 进一步保留数据集、完整模型、检索/切片参数和缓存对象。旧切片（无 `experiment`）显示 `-`（未知），严格配对时因缺少数据集 SHA 失败，不能用来声明优化。
 
 ### 9.2 测试记录（2026-07-13）
 

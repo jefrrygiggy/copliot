@@ -75,3 +75,10 @@ _middleware_deploy.yml
 
 # Alembic (keep structure, but ignore local dev dbs inside)
 # migrations/ is committed
+
+# Local tool state (workbuddy memory, zcode plans) and scratch artifacts
+.workbuddy/
+.zcode/
+.tmp_resume_docs/
+runs_tmp*
+scripts/_tmp_*

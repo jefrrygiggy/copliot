@@ -26,10 +26,12 @@
 - Provider factory supporting OpenAI and Anthropic-compatible protocols
 
 ### Embedding
-- BAAI/bge-large-zh-v1.5 (local, 1024 dim)
+- Current runtime/evaluation provider: Alibaba Cloud Bailian / DashScope `text-embedding-v4` (remote API, 1024 dim)
+- Optional provider: BGE via a self-hosted remote HTTP service or local model fallback
 
 ### Reranker
-- BAAI/bge-reranker-large (local)
+- Current runtime/evaluation provider: Alibaba Cloud Bailian / DashScope `qwen3-rerank` (remote API)
+- Optional provider: BGE via a self-hosted remote `/rerank` service or local cross-encoder
 
 ### Storage
 - MySQL 8.4 (`asyncmy`, `utf8mb4`)
@@ -203,7 +205,7 @@ RabbitMQ Exchange (topic: "copilot", at-least-once)
    ↓
 document.parse   ←  layout-aware element tree → version-scoped heading-aware parent/child chunks
    ↓
-document.embed   ←  EmbeddingConsumer uses BGE (Redis-cached, recomputes on miss)
+document.embed   ←  EmbeddingConsumer uses configured provider (currently DashScope; Redis-cached, recomputes on miss)
    ↓
 document.index   ←  IndexConsumer replaces only (document_id, document_version) in Milvus
                     then atomically switches active_version and bumps tenant corpus generation
@@ -226,7 +228,7 @@ preprocessor before the shared parent/child chunker:
 
 四种解析器统一输出有序 `StructuredDocument`/`DocumentElement`，而不是先压平成纯文本。
 `heading_aware_parent_child` 只在单个元素超长时使用Overlap；表格独立切片，超长表格按行拆分并重复表头。
-子Chunk目标360 Token、硬上限480 Token，避免超过BGE的512位置上限；父Chunk最大1000 Token，
+子Chunk目标360 Token、硬上限480 Token，以控制检索粒度并兼容可选 BGE Provider；父Chunk最大1000 Token，
 只保存在MySQL并在Rerank后扩展，不参与Embedding。Chunk metadata保留heading path、element ids/types、
 页码范围、parser和token count。
 
@@ -283,7 +285,7 @@ preserves retrieval evidence.
 ```
 User Query
   ↓
-Embed (BGE)                          <- aembed_query (degrades to [] on failure -> BM25-only)
+Embed (DashScope text-embedding-v4)  <- current remote provider; query failure degrades to [] -> BM25-only
   ↓
 MilvusVectorStore (dense, COSINE) ┐  each store's NATIVE retriever, called separately
                                   │  (NOT QueryFusionRetriever - it lacks return_exceptions,
@@ -291,7 +293,7 @@ in-process BM25 (rank_bm25 + jieba) ─────────┘  so one sub-r
   ↓
 Reciprocal Rank Fusion (RRF, k=60)   <- rank-based 1/(k+rank): makes dense + BM25 comparable
   ↓ (fixes BC-014 at the root - raw cosine vs BM25 are never merged)
-Rerank (BGE cross-encoder)           <- remote /rerank -> local HuggingFaceCrossEncoder.score -> merge order
+Rerank (DashScope qwen3-rerank)      <- current remote provider -> local BGE fallback -> merge order
   ↓
 Top-K Documents (list[dict], contract B)
   ↓
@@ -346,9 +348,11 @@ fields. `document_id` is set via `node.relationships[NodeRelationship.SOURCE]` (
 returns `list[dict]` with keys `id, content, score, source, document_id, department_ids(list[str]),
 role_ids(list[str]), title, filename`. `score` is the RRF-fused rank score (not raw cosine/BM25).
 
-**Reranker**: `infrastructure/langchain/reranker.py` is a 3-tier fallback. Remote BGE `/rerank` ->
-local `HuggingFaceCrossEncoder.score` (run via `asyncio.to_thread` so the 1.3GB model load + inference
-never blocks the event loop) -> merge-order passthrough. Every tier **preserves all ACL fields**
+**Reranker**: with the current `RERANK_PROVIDER=dashscope`,
+`infrastructure/langchain/reranker.py` uses a 3-tier fallback: DashScope `qwen3-rerank` -> local BGE
+`HuggingFaceCrossEncoder.score` (run via `asyncio.to_thread` so model loading and inference never block
+the event loop) -> merge-order passthrough. With `RERANK_PROVIDER=bge`, the first tier can instead be
+the self-hosted remote BGE `/rerank` endpoint. Every tier **preserves all ACL fields**
 (`document_id`/`department_ids`/`role_ids`/`title`/`filename`) so source provenance remains available
 to the final Context Guard. (langchain >= 1.0 dropped `CrossEncoderReranker`; we call
 `.score([(query, content), ...])` directly - same model, no dropped dependency.)

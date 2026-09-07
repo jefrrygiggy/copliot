@@ -144,7 +144,7 @@ class Settings(BaseSettings):
     ANTHROPIC_MODEL: str = "hy3-preview"
     ANTHROPIC_BASE_URL: str = "https://api.lkeap.cloud.tencent.com/plan/anthropic"
 
-    # Embedding (BGE)
+    # Embedding dimensions shared by the active provider and Milvus schema.
     EMBEDDING_MODEL: str = "BAAI/bge-large-zh-v1.5"
     EMBEDDING_DIMENSION: int = 1024
     # Remote BGE serving. When set, embeddings/reranking are served by an HTTP
@@ -157,10 +157,10 @@ class Settings(BaseSettings):
     # without running paid inference; MinIO is actively probed.
     READINESS_REQUIRED_COMPONENTS: str = "mysql,redis,milvus,rabbitmq,minio,elasticsearch,llm,embedding,reranker"
 
-    # Embedding/rerank provider selection. ``dashscope`` is the default and
-    # serves both via Alibaba DashScope (OpenAI-compatible embeddings + native
-    # rerank API); the stopped self-hosted BGE server remains selectable via
-    # ``*_PROVIDER=bge`` for local/offline runs.
+    # Embedding/rerank provider selection. ``dashscope`` is the current default
+    # and evaluation baseline (OpenAI-compatible embeddings + native rerank API).
+    # ``bge`` remains selectable for a self-hosted remote service when the URLs
+    # above are configured, or for local/offline loading when they are empty.
     EMBEDDING_PROVIDER: str = "dashscope"  # "dashscope" | "bge" | "local"
     RERANK_PROVIDER: str = "dashscope"  # "dashscope" | "bge" | "local"
     DASHSCOPE_API_KEY: str = ""

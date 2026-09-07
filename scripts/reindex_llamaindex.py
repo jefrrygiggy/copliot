@@ -1,12 +1,11 @@
-"""Migrate legacy document data into the v2 LlamaIndex Milvus store.
+"""Rebuild the Milvus child/parent and Elasticsearch retrieval indexes.
 
 Iterates every document in MySQL, resolves each chunk's embedding
 (Redis cache first, then ``aembed_documents`` with a cache write-back), builds
 LlamaIndex ``TextNode``\\ s via ``ingest.build_text_nodes`` (which sets the
 ``document_id`` column through the SOURCE relationship - see CONTRACT A),
-deletes any stale nodes for the doc from the v2 Milvus store, then re-ingests.
-The BM25 leg of retrieval reads its corpus from MySQL directly, so there is
-no separate ES/BM25 index to write here.
+deletes the active version from both Milvus collections and Elasticsearch,
+then dual-writes the same child/parent nodes to all required stores.
 
 Standalone + async. Boots infra the same way the rest of the codebase does:
 ``configure_llamaindex()`` once, then ``async_session_factory`` (which lazy-inits
@@ -37,7 +36,7 @@ logger = logging.getLogger("reindex_llamaindex")
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Reindex legacy document data into the v2 LlamaIndex Milvus store.",
+        description="Rebuild Milvus child/parent and Elasticsearch indexes.",
     )
     p.add_argument(
         "--doc-id",
@@ -130,14 +129,21 @@ async def _reindex_document(
     redis_client: Any,
     aembed_documents: Any,
     build_text_nodes: Any,
+    build_parent_text_nodes: Any,
+    parent_mean_embeddings: Any,
     ingest_nodes: Any,
+    ingest_parent_nodes: Any,
     delete_document_from_stores: Any,
+    delete_parent_document_version: Any,
+    es_delete_document_version: Any,
+    es_index_nodes: Any,
 ) -> tuple[bool, int, str]:
     """Reindex a single document. Returns (ok, chunk_count, message).
 
-    Loads chunks + acl, resolves embeddings, builds TextNodes, drops stale
-    nodes for the doc, then ingests. Per-document failures are caught and
-    reported so the run continues.
+    Loads chunks + ACL, derives child and parent vectors, and replaces one
+    active version atomically from the command's point of view.  A failed
+    required leg fails this document instead of silently producing a partial
+    retrieval corpus.
     """
     doc_id = str(doc.id)
     chunks = await repo.get_chunks(doc_id)
@@ -150,24 +156,42 @@ async def _reindex_document(
     # build_text_nodes reads .acl_entries off the document.
     document = doc_with_acl
 
+    children = [
+        chunk for chunk in chunks if getattr(chunk, "chunk_type", "child") == "child"
+    ]
+    parents = [
+        chunk for chunk in chunks if getattr(chunk, "chunk_type", "child") == "parent"
+    ]
     embeddings = await _resolve_embeddings(
-        chunks,
+        children,
         redis_client=redis_client,
         aembed_documents=aembed_documents,
     )
-    missing = sum(1 for c in chunks if str(c.id) not in embeddings)
+    missing = sum(1 for chunk in children if str(chunk.id) not in embeddings)
     if missing:
-        logger.warning("doc %s: %d/%d chunks have no embedding and will be skipped", doc_id, missing, len(chunks))
+        return False, 0, f"{missing}/{len(children)} child chunks have no embedding"
 
-    nodes = build_text_nodes(chunks, document, embeddings)
-    if not nodes:
-        return False, 0, "no nodes built (all chunks missing embeddings?)"
+    child_nodes = build_text_nodes(children, document, embeddings)
+    derived_parent_embeddings = parent_mean_embeddings(chunks, embeddings)
+    parent_nodes = build_parent_text_nodes(
+        parents, document, derived_parent_embeddings
+    )
+    if not child_nodes:
+        return False, 0, "no child nodes built"
 
-    # Idempotent pre-index cleanup: drop stale nodes for this doc from the
-    # Milvus store before re-inserting. Re-insert with the same id_ upserts.
-    await delete_document_from_stores(doc_id)
-    await ingest_nodes(nodes)
-    return True, len(nodes), f"ingested {len(nodes)} nodes"
+    version = int(document.active_version or document.version or 1)
+    await delete_document_from_stores(doc_id, version)
+    await delete_parent_document_version(doc_id, version)
+    await es_delete_document_version(doc_id, version)
+    await ingest_nodes(child_nodes)
+    await ingest_parent_nodes(parent_nodes)
+    await es_index_nodes(child_nodes + parent_nodes)
+    node_count = len(child_nodes) + len(parent_nodes)
+    return (
+        True,
+        node_count,
+        f"indexed {len(child_nodes)} child + {len(parent_nodes)} parent nodes",
+    )
 
 
 async def _iter_documents(
@@ -212,6 +236,10 @@ async def main() -> int:
     # --- Boot infra (matches main.py + quant_eval.py: configure LlamaIndex
     # globals, then rely on lazy async_session_factory + redis_client). ---
     from copilot.infrastructure.database.connection import async_session_factory
+    from copilot.infrastructure.elasticsearch.pipeline import (
+        es_delete_document_version,
+        es_index_nodes,
+    )
     from copilot.infrastructure.langchain.embeddings import aembed_documents
     from copilot.infrastructure.llamaindex import ingest
     from copilot.infrastructure.llamaindex.settings import configure_llamaindex
@@ -251,8 +279,14 @@ async def main() -> int:
                         redis_client=redis_client,
                         aembed_documents=aembed_documents,
                         build_text_nodes=ingest.build_text_nodes,
+                        build_parent_text_nodes=ingest.build_parent_text_nodes,
+                        parent_mean_embeddings=ingest.parent_mean_embeddings,
                         ingest_nodes=ingest.ingest_nodes,
+                        ingest_parent_nodes=ingest.ingest_parent_nodes,
                         delete_document_from_stores=ingest.delete_document_from_stores,
+                        delete_parent_document_version=ingest.delete_parent_document_version,
+                        es_delete_document_version=es_delete_document_version,
+                        es_index_nodes=es_index_nodes,
                     )
                     if success:
                         ok += 1
@@ -290,8 +324,14 @@ async def main() -> int:
                             redis_client=redis_client,
                             aembed_documents=aembed_documents,
                             build_text_nodes=ingest.build_text_nodes,
+                            build_parent_text_nodes=ingest.build_parent_text_nodes,
+                            parent_mean_embeddings=ingest.parent_mean_embeddings,
                             ingest_nodes=ingest.ingest_nodes,
+                            ingest_parent_nodes=ingest.ingest_parent_nodes,
                             delete_document_from_stores=ingest.delete_document_from_stores,
+                            delete_parent_document_version=ingest.delete_parent_document_version,
+                            es_delete_document_version=es_delete_document_version,
+                            es_index_nodes=es_index_nodes,
                         )
                         if success:
                             ok += 1

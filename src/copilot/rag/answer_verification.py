@@ -9,8 +9,8 @@ cheap to compute:
 2. **Hallucination scan** — entities (numbers / dates / proper-noun names)
    present in the answer but absent from every source chunk are flagged as
    potential hallucinations.
-3. **Citation coverage**  — fraction of answer sentences that carry a
-   ``[N]`` citation marker.
+3. **Claim-level citations** — coverage, marker validity, support correctness
+   and end-to-end completeness for answer sentences carrying ``[N]``.
 
 The three signals are merged into a single ``pass / warn / fail`` verdict.
 """
@@ -33,9 +33,10 @@ GROUNDING_THRESHOLD = 0.30
 # A sentence is "cited" when it contains one or more ``[N]`` markers.
 CITATION_PATTERN = re.compile(r"\[\d+\]")
 
-# Entity patterns for the hallucination scanner.
+# Entity patterns for the hallucination scanner. Digits directly attached to
+# a letter (S1, P7, 2FA) are part of a code, not a standalone number.
 NUMBER_PATTERN = re.compile(
-    r"(?<!\d)\d+(?:\.\d+)?\s*(?:万元|亿元|%|％|倍|次|个|人|元|万|亿)?(?!\d)"
+    r"(?<![\dA-Za-z])\d+(?:\.\d+)?\s*(?:万元|亿元|%|％|倍|次|个|人|元|万|亿)?(?!\d)"
 )
 DATE_PATTERN = re.compile(
     r"\b(?:20\d{2}|19\d{2})[-/年](?:0?[1-9]|1[0-2])[-/月](?:0?[1-9]|[12]\d|3[01])日?"
@@ -66,6 +67,11 @@ class VerificationResult:
     ungrounded_sentences: list[str] = field(default_factory=list)
     hallucination_flags: list[dict] = field(default_factory=list)
     citation_coverage: float = 0.0
+    citation_validity: float = 0.0
+    citation_correctness: float = 0.0
+    citation_completeness: float = 0.0
+    invalid_citations: list[int] = field(default_factory=list)
+    unsupported_cited_sentences: list[str] = field(default_factory=list)
     explanation: str = ""
 
 
@@ -118,22 +124,73 @@ def verify_answer(
     grounded = len(sentences) - len(result.ungrounded_sentences)
     result.grounded_ratio = grounded / len(sentences)
 
-    # 2. Entity-level hallucination scan (only run over ungrounded sentences
-    #    to avoid double-counting — already flagged above)
-    if result.ungrounded_sentences:
-        for sent in result.ungrounded_sentences:
-            for ent, kind in _extract_entities(sent):
-                if not _in_sources(ent, source_texts):
-                    result.hallucination_flags.append(
-                        {"entity": ent, "kind": kind, "sentence": sent[:120]}
-                    )
+    # 2. Entity-level hallucination scan. Runs over *every* sentence (with
+    #    citation markers stripped first — the marker itself is not content):
+    #    numbers, dates and ratios embedded in otherwise-grounded sentences
+    #    are exactly the hallucinations a bag-of-words grounding check cannot
+    #    see, but the docstring contract ("entities present in the answer but
+    #    absent from every source chunk are flagged") requires them to be
+    #    flagged.
+    for sent in sentences:
+        bare = _strip_citations(sent)
+        for ent, kind in _extract_entities(bare):
+            if not _in_sources(ent, source_texts):
+                result.hallucination_flags.append(
+                    {"entity": ent, "kind": kind, "sentence": sent[:120]}
+                )
 
-    # 3. Citation coverage
-    cited = sum(1 for s in sentences if CITATION_PATTERN.search(s))
-    result.citation_coverage = cited / len(sentences)
+    # 3. Claim-level citation diagnostics.  Coverage alone can be gamed by
+    # attaching ``[1]`` to every sentence, so also verify that every marker
+    # resolves and that the specifically cited source supports the sentence.
+    citation_sources = _citation_source_map(source_chunks, citations or [])
+    marker_count = 0
+    valid_marker_count = 0
+    cited_claims = 0
+    correctly_cited_claims = 0
+    for sent in sentences:
+        indices = _citation_indices(sent)
+        if not indices:
+            continue
+        cited_claims += 1
+        marker_count += len(indices)
+        valid_indices = [index for index in indices if index in citation_sources]
+        valid_marker_count += len(valid_indices)
+        result.invalid_citations.extend(
+            index for index in indices if index not in citation_sources
+        )
+
+        cited_bows = [
+            _bow(str(citation_sources[index].get("content", "")))
+            for index in valid_indices
+        ]
+        all_markers_valid = len(valid_indices) == len(indices)
+        if all_markers_valid and _is_grounded(
+            _strip_citations(sent),
+            cited_bows,
+            threshold=GROUNDING_THRESHOLD,
+        ):
+            correctly_cited_claims += 1
+        else:
+            result.unsupported_cited_sentences.append(sent)
+
+    result.citation_coverage = cited_claims / len(sentences)
+    result.citation_validity = (
+        valid_marker_count / marker_count if marker_count else 0.0
+    )
+    result.citation_correctness = (
+        correctly_cited_claims / cited_claims if cited_claims else 0.0
+    )
+    result.citation_completeness = correctly_cited_claims / len(sentences)
 
     # ── Verdict decision ──
-    if result.grounded_ratio >= WARN_GROUNDED_RATIO and not result.hallucination_flags:
+    citation_warning = bool(result.invalid_citations) or (
+        cited_claims > 0 and result.citation_correctness < 0.5
+    )
+    if (
+        result.grounded_ratio >= WARN_GROUNDED_RATIO
+        and not result.hallucination_flags
+        and not citation_warning
+    ):
         result.verdict = "pass"
     elif result.grounded_ratio < FAIL_GROUNDED_RATIO or len(result.hallucination_flags) >= 3:
         result.verdict = "fail"
@@ -153,6 +210,62 @@ def _split_sentences(text: str) -> list[str]:
     """Split text into sentences, filtering out whitespace-only entries."""
     parts = SENTENCE_SEP.split(text)
     return [p.strip() for p in parts if p and len(p.strip()) > 2]
+
+
+def _citation_indices(sentence: str) -> list[int]:
+    """Return citation marker indices in occurrence order."""
+    return [int(marker[1:-1]) for marker in CITATION_PATTERN.findall(sentence)]
+
+
+def _strip_citations(sentence: str) -> str:
+    return CITATION_PATTERN.sub("", sentence).strip()
+
+
+def _citation_source_map(
+    source_chunks: list[dict],
+    citations: list[dict],
+) -> dict[int, dict]:
+    """Resolve citation indices to the exact post-ACL source chunks.
+
+    Current runtime metadata carries ``index`` plus ``chunk_id``/``doc_id``.
+    Older tests and stored slices may only carry ``index``; positional fallback
+    keeps those artifacts readable while still refusing out-of-range markers.
+    """
+    by_chunk_id: dict[str, dict] = {}
+    by_document_id: dict[str, list[dict]] = {}
+    for chunk in source_chunks:
+        for key in ("id", "matched_chunk_id"):
+            value = str(chunk.get(key) or "")
+            if value:
+                by_chunk_id[value] = chunk
+        document_id = str(chunk.get("document_id") or "")
+        if document_id:
+            by_document_id.setdefault(document_id, []).append(chunk)
+
+    resolved: dict[int, dict] = {}
+    for citation in citations:
+        try:
+            index = int(citation.get("index"))
+        except (TypeError, ValueError):
+            continue
+        chunk_id = str(citation.get("chunk_id") or "")
+        doc_id = str(citation.get("doc_id") or "")
+        source = by_chunk_id.get(chunk_id)
+        if source is None and doc_id and len(by_document_id.get(doc_id, [])) == 1:
+            source = by_document_id[doc_id][0]
+        # Positional fallback is only for legacy metadata that did not persist
+        # stable source identifiers.  If an identifier is present but stale,
+        # treating the same numeric position as valid would hide citation drift.
+        if (
+            source is None
+            and not chunk_id
+            and not doc_id
+            and 1 <= index <= len(source_chunks)
+        ):
+            source = source_chunks[index - 1]
+        if source is not None:
+            resolved[index] = source
+    return resolved
 
 
 def _bow(text: str) -> set[str]:
@@ -241,5 +354,8 @@ def _explain(result: VerificationResult, total_sentences: int) -> str:
         f"ungrounded={len(result.ungrounded_sentences)}",
         f"hallucination_flags={len(result.hallucination_flags)}",
         f"citation_coverage={result.citation_coverage:.0%}",
+        f"citation_validity={result.citation_validity:.0%}",
+        f"citation_correctness={result.citation_correctness:.0%}",
+        f"citation_completeness={result.citation_completeness:.0%}",
     ]
     return "; ".join(parts)

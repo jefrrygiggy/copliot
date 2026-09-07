@@ -235,7 +235,6 @@ async def _check_elasticsearch() -> dict[str, Any]:
         from copilot.config import settings
         from copilot.infrastructure.elasticsearch.client import get_elasticsearch_client
 
-        start = time.monotonic()
         client = get_elasticsearch_client()
         health = await client.cluster.health()
         status = str((health or {}).get("status", ""))

@@ -39,6 +39,10 @@ services:
       - copilot-net
 
   redis:
+    # NOTE (2026-08-29): a durable LangGraph checkpoint backend requires the
+    # RediSearch module (redis-stack-server image). Docker Hub access is
+    # currently broken (dead registry mirrors), so plain redis stays and the
+    # 5 checkpoint-resume evaluation cases are reported as "unsupported".
     image: redis:7-alpine
     container_name: copilot-redis
     restart: unless-stopped

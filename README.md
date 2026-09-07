@@ -57,8 +57,8 @@ Enterprise Knowledge Copilot 是一个**企业级知识治理与智能问答平�
 | **词法检索** | rank_bm25 + jieba（语料来自 MySQL `document_chunks`） |
 | **向量数据库** | Milvus 2.4+ |
 | **LLM** | 工厂化配置，支持 OpenAI / Anthropic 兼容协议 |
-| **Embedding** | 可配置 DashScope / 远程 BGE / 本地 BGE |
-| **Reranker** | 可配置 DashScope Qwen3-Rerank / BGE |
+| **Embedding** | 当前：阿里云百炼 DashScope `text-embedding-v4`；可选远程/本地 BGE |
+| **Reranker** | 当前：阿里云百炼 DashScope `qwen3-rerank`；可选远程/本地 BGE |
 | **RAG** | LangChain + LangGraph |
 | **前端** | Vue 3 + TypeScript + Pinia + Vite |
 | **监控** | Prometheus + prometheus-fastapi-instrumentator |
@@ -73,7 +73,7 @@ Enterprise Knowledge Copilot 是一个**企业级知识治理与智能问答平�
 - Supervisor 动态拆解任务，通过 LangGraph `Send` 并行调度无依赖专家步骤
 - Research Agent 内部执行自纠错 RAG，Reviewer 负责事实一致性与引用覆盖校验
 - 双路召回：Milvus 语义 + 进程内 BM25 关键词
-- BGE-reranker 精排 → Top-K 上下文
+- 百炼 `qwen3-rerank` 远程精排 → Top-K 上下文
 - 可配置 LLM 生成 → 规则验证 → 忠实度校验 → 安全兜底
 
 ### 🔄 知识治理闭环
@@ -304,23 +304,33 @@ uv run python scripts/demo_rag_matrix.py
 | `RABBITMQ_URL` | RabbitMQ AMQP 地址 |
 | `MINIO_ENDPOINT` | MinIO 服务地址 |
 | `MILVUS_URI` | Milvus HTTP 地址 |
-| `BGE_MODEL_SERVER` | 自部署 BGE 模型服务地址（见下方说明） |
+| `DASHSCOPE_API_KEY` | 阿里云百炼 API Key；当前 Embedding 与 Rerank 共用 |
+| `EMBEDDING_PROVIDER` / `RERANK_PROVIDER` | 当前均为 `dashscope`；也支持切换为 `bge` |
 | `RAG_ENGINE` | `multi_agent` 启用 Supervisor 分层编排；`langgraph` 仅使用 RAG 子图 |
 
 ---
 
-## 📡 BGE 模型服务
+## 📡 远程模型服务（当前基线）
 
-项目默认使用本地部署的 **BGE Embedding + Reranker** 服务：
+项目当前运行和量化测评均调用**阿里云百炼（DashScope）**：Embedding 使用
+`text-embedding-v4`（1024 维），Reranker 使用 `qwen3-rerank`。前者走 DashScope
+OpenAI 兼容 Embedding 接口，后者走百炼原生文本排序接口，后端进程不加载这两个模型。
 
-- 协议：OpenAI 兼容（`/v1/embeddings`，`/v1/rerank`）
-- 部署：Nginx 反代到自部署 BGE 容器
+在 `.env` 中配置当前基线：
 
-在 `.env` 中配置：
-
+```ini
+EMBEDDING_PROVIDER=dashscope
+RERANK_PROVIDER=dashscope
+DASHSCOPE_API_KEY=<your-api-key>
+DASHSCOPE_EMBEDDING_MODEL=text-embedding-v4
+DASHSCOPE_EMBEDDING_DIMENSIONS=1024
+DASHSCOPE_RERANK_MODEL=qwen3-rerank
 ```
-BGE_MODEL_SERVER=http://<server-ip>/bge
-```
+
+代码也支持 `bge` Provider：配置 `EMBEDDING_SERVICE_URL` / `RERANK_SERVICE_URL`
+时调用自托管远程 BGE 的 `/embed` / `/rerank`；URL 留空时才在后端本地加载 BGE。
+这属于可选部署方式，不是当前测评结果的模型来源。切换 Embedding Provider 后必须清理
+`embedding:*` 缓存并全量重建 Milvus 向量，禁止混用不同模型的向量空间。
 
 ---
 

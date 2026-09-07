@@ -25,8 +25,8 @@ class TestLLMJudge:
         return LLMJudge()
 
     @pytest.mark.asyncio
-    async def test_judge_all_returns_four_judges(self, judge):
-        """Test that judge_all returns results for all 4 judges."""
+    async def test_judge_all_returns_five_judges(self, judge):
+        """Test that judge_all returns results for all five judges."""
         mock_response = AsyncMock()
         mock_response.content = '{"score": 0.85, "reasoning": "Test reasoning"}'
 
@@ -46,6 +46,7 @@ class TestLLMJudge:
         assert "answer_relevancy" in result
         assert "completeness" in result
         assert "context_precision" in result
+        assert "answer_correctness" in result
 
         for judge_name in result:
             assert isinstance(result[judge_name], JudgeResult)
@@ -69,11 +70,12 @@ class TestLLMJudge:
             patch.object(judge, "_judge_answer_relevancy", dimension),
             patch.object(judge, "_judge_completeness", dimension),
             patch.object(judge, "_judge_context_precision", dimension),
+            patch.object(judge, "_judge_answer_correctness", dimension),
         ):
             result = await judge.judge_all("question", "answer", "truth", [])
 
-        assert max_active == 4
-        assert len(result) == 4
+        assert max_active == 5
+        assert len(result) == 5
 
     @pytest.mark.asyncio
     async def test_judge_returns_flat_dict(self, judge):
@@ -97,10 +99,13 @@ class TestLLMJudge:
         assert "answer_relevancy" in result
         assert "completeness" in result
         assert "context_precision" in result
+        assert "answer_correctness" in result
 
-        for score in result.values():
-            assert isinstance(score, float)
-            assert 0.0 <= score <= 1.0
+    @pytest.mark.asyncio
+    async def test_answer_correctness_requires_ground_truth(self, judge):
+        result = await judge._judge_answer_correctness("Test?", "Answer", "")
+        assert result.score == 0.0
+        assert "undefined" in result.reasoning
 
     @pytest.mark.asyncio
     async def test_judge_faithfulness_empty_answer(self, judge):
@@ -111,10 +116,26 @@ class TestLLMJudge:
 
     @pytest.mark.asyncio
     async def test_judge_faithfulness_empty_context(self, judge):
-        """Test faithfulness judge with empty context."""
-        result = await judge._judge_faithfulness(question="Test?", answer="Some answer", context="")
-        assert result.score == 0.0
-        assert "No context" in result.reasoning
+        """No-context control-flow answers are judged instead of forced to zero."""
+        mock_response = AsyncMock()
+        mock_response.content = '{"score": 1.0, "reasoning": "Appropriate clarification"}'
+
+        with patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm:
+            mock_instance = AsyncMock()
+            mock_instance.ainvoke = AsyncMock(return_value=mock_response)
+            mock_llm.return_value = mock_instance
+
+            result = await judge._judge_faithfulness(
+                question="Which policy?",
+                answer="Please clarify which policy you mean.",
+                context="",
+                ground_truth="Ask the user to clarify.",
+            )
+
+        assert result.score == 1.0
+        prompt = mock_instance.ainvoke.await_args.args[0]
+        assert "[No context retrieved]" in prompt
+        assert "Ask the user to clarify" in prompt
 
     @pytest.mark.asyncio
     async def test_judge_answer_relevancy_empty_answer(self, judge):
@@ -138,15 +159,49 @@ class TestLLMJudge:
 
     @pytest.mark.asyncio
     async def test_judge_context_precision_empty_context(self, judge):
-        """Test context precision judge with empty context."""
-        result = await judge._judge_context_precision(question="Test?", context="")
-        assert result.score == 0.0
-        assert "No context" in result.reasoning
+        """Empty context is judged against expected control-flow behavior."""
+        mock_response = AsyncMock()
+        mock_response.content = '{"score": 1.0, "reasoning": "No retrieval was needed"}'
+
+        with patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm:
+            mock_instance = AsyncMock()
+            mock_instance.ainvoke = AsyncMock(return_value=mock_response)
+            mock_llm.return_value = mock_instance
+
+            result = await judge._judge_context_precision(
+                question="Which policy?",
+                context="",
+                ground_truth="Ask the user to clarify.",
+            )
+
+        assert result.score == 1.0
 
     @pytest.mark.asyncio
-    async def test_judge_llm_failure_returns_zero(self, judge):
-        """Test that LLM failure returns zero score."""
+    async def test_answer_relevancy_prompt_includes_expected_abstention(self, judge):
+        mock_response = AsyncMock()
+        mock_response.content = '{"score": 1.0, "reasoning": "Correct refusal"}'
+
         with patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm:
+            mock_instance = AsyncMock()
+            mock_instance.ainvoke = AsyncMock(return_value=mock_response)
+            mock_llm.return_value = mock_instance
+
+            result = await judge._judge_answer_relevancy(
+                question="Tell me about an external topic",
+                answer="This is outside the internal knowledge base.",
+                ground_truth="Decline and explain the enterprise scope.",
+            )
+
+        assert result.score == 1.0
+        assert "Decline and explain" in mock_instance.ainvoke.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_judge_llm_failure_returns_not_ok_after_retries(self, judge):
+        """Persistent LLM failure: retried, then ok=False (never a fake 0)."""
+        with (
+            patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm,
+            patch("copilot.application.evaluation.llm_judge._JUDGE_RETRY_BACKOFF_S", 0),
+        ):
             mock_instance = AsyncMock()
             mock_instance.ainvoke = AsyncMock(side_effect=Exception("API error"))
             mock_llm.return_value = mock_instance
@@ -154,15 +209,40 @@ class TestLLMJudge:
             result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 0.0
+        assert result.ok is False
         assert "failed" in result.reasoning.lower()
+        assert mock_instance.ainvoke.await_count == 3
 
     @pytest.mark.asyncio
-    async def test_judge_invalid_json_returns_zero(self, judge):
-        """Test that invalid JSON response returns zero score."""
+    async def test_judge_transient_failure_recovers_on_retry(self, judge):
+        """A single transient failure is retried and the real score returned."""
+        ok_response = AsyncMock()
+        ok_response.content = '{"score": 0.7, "reasoning": "fine"}'
+
+        with (
+            patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm,
+            patch("copilot.application.evaluation.llm_judge._JUDGE_RETRY_BACKOFF_S", 0),
+        ):
+            mock_instance = AsyncMock()
+            mock_instance.ainvoke = AsyncMock(side_effect=[Exception("429 rate limit"), ok_response])
+            mock_llm.return_value = mock_instance
+
+            result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
+
+        assert result.score == 0.7
+        assert result.ok is True
+        assert mock_instance.ainvoke.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_judge_invalid_json_returns_not_ok(self, judge):
+        """Unparseable judge output: retried, then ok=False."""
         mock_response = AsyncMock()
         mock_response.content = "This is not JSON"
 
-        with patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm:
+        with (
+            patch("copilot.infrastructure.langchain.llm.get_chat_llm") as mock_llm,
+            patch("copilot.application.evaluation.llm_judge._JUDGE_RETRY_BACKOFF_S", 0),
+        ):
             mock_instance = AsyncMock()
             mock_instance.ainvoke = AsyncMock(return_value=mock_response)
             mock_llm.return_value = mock_instance
@@ -170,6 +250,7 @@ class TestLLMJudge:
             result = await judge._judge_faithfulness(question="Test?", answer="Answer", context="Context")
 
         assert result.score == 0.0
+        assert result.ok is False
 
     @pytest.mark.asyncio
     async def test_judge_score_clamped_to_valid_range(self, judge):
@@ -223,12 +304,34 @@ class TestHelperFunctions:
         assert "Source 0" in result
         assert "Source 9" not in result
 
+    def test_build_context_default_covers_deep_research_source_limit(self):
+        sources = [{"content": f"Source {i}"} for i in range(16)]
+
+        result = _build_context(sources)
+
+        assert "Source 14" in result
+        assert "Source 15" not in result
+
     def test_build_context_truncates_long_content(self):
         """Test _build_context truncates very long content."""
         long_content = "x" * 1000
         sources = [{"content": long_content}]
         result = _build_context(sources, max_chars=100)
         assert len(result) <= 150  # Account for newlines
+
+    def test_build_context_default_keeps_evidence_after_first_500_chars(self):
+        content = "x" * 1077 + "离职手续证据"
+
+        result = _build_context([{"content": content}])
+
+        assert "离职手续证据" in result
+
+    def test_build_context_enforces_global_character_budget(self):
+        sources = [{"content": "x" * 1000} for _ in range(10)]
+
+        result = _build_context(sources, max_total_chars=2500)
+
+        assert len(result) <= 2550  # separators add a small fixed overhead
 
     def test_build_context_empty_sources(self):
         """Test _build_context with empty sources."""

@@ -28,8 +28,8 @@ Build an enterprise-grade knowledge governance platform based on:
 * **Lexical Retrieval (BM25)**: Elasticsearch 8.x (BM25-scored inverted index, query-time ACL/version filters; restored 2026-08-28 replacing the in-process `rank_bm25` fit; `jieba` remains the shared tokenizer for evaluation metrics)
 * **Vector Search**: Milvus 2.4+
 * **LLM**: OpenAI GPT-4o
-* **Embedding**: BAAI/bge-large-zh-v1.5 (local)
-* **Reranker**: BAAI/bge-reranker-large (local)
+* **Embedding**: Alibaba Cloud Bailian / DashScope `text-embedding-v4` (current remote provider); BGE remote/local is optional
+* **Reranker**: Alibaba Cloud Bailian / DashScope `qwen3-rerank` (current remote provider); BGE remote/local is optional
 * **RAG Framework**: LangChain + LangGraph
 * **Monitoring**: Prometheus + prometheus-fastapi-instrumentator
 
@@ -160,7 +160,7 @@ Use RabbitMQ for:
 
 All long-running jobs must be asynchronous.
 
-Consumer chain: parse → embed (BGE) → index (Milvus children+parents via mean-of-children vectors; Elasticsearch dual-write for the lexical leg)
+Consumer chain: parse → embed (configured provider; currently DashScope) → index (Milvus children+parents via mean-of-children vectors; Elasticsearch dual-write for the lexical leg)
 
 ---
 
@@ -173,7 +173,7 @@ Milvus (vector: child + parent collections) + Elasticsearch (lexical BM25, query
 ↓
 Merge & Deduplicate
 ↓
-Rerank (BGE-reranker)
+Rerank (configured provider; currently DashScope qwen3-rerank)
 ↓
 TopK → LLM (GPT-4o)
 ```

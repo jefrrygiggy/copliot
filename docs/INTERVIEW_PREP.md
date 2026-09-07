@@ -45,8 +45,8 @@
 | 全文检索 | rank_bm25 + jieba（MySQL chunk 语料） | 中文分词 + BM25 |
 | 向量库 | Milvus 2.4+ (IVF_FLAT + COSINE) | 语义召回 |
 | LLM | GPT-4o（实测用 mimo-v2.5 Anthropic 协议） | 生成/评分 |
-| Embedding | BAAI/bge-large-zh-v1.5 (1024维) | 中文语义 |
-| Reranker | BAAI/bge-reranker-large (cross-encoder) | 精排 |
+| Embedding | 百炼 DashScope `text-embedding-v4`（远程 API，1024维） | 当前运行与测评基线；BGE 为可选 Provider |
+| Reranker | 百炼 DashScope `qwen3-rerank`（远程 API） | 当前运行与测评基线；BGE 为可选 Provider |
 | RAG 框架 | LangChain + LangGraph | 工作流编排 |
 | 文档访问 | LlamaIndex | 原生 VectorStore + RRF 融合（接管 ingestion/retrieval，编排仍归 LangGraph）|
 | 监控 | Prometheus + prometheus-fastapi-instrumentator | 指标 |
@@ -135,7 +135,7 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 - **每路降级**：Milvus 挂 -> BM25-only；BM25 挂 -> Milvus-only；都挂 -> `[]`，各计 `degradation_events_total`。
 - 返回 `list[dict]`（contract B：`id/content/score/source/document_id/department_ids[list]/role_ids[list]/title/filename`），`score` 是 RRF 融合分（非原始 cosine/BM25）。
 
-**Rerank**（`infrastructure/langchain/reranker.py`）三级回退：远程 BGE `/rerank` -> 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 避免阻塞 event loop；langchain>=1.0 已删 `CrossEncoderReranker`，直接调 `.score([(query,content),...])`） -> **失败保合并顺序 `documents[:top_k]`（BC-010）**。**每层都透传全部 ACL 字段**（document_id/department_ids/role_ids/title/filename），保证 Stage-2 `filter_by_acl` 零信任校验在 rerank 后仍有效。
+**Rerank**（`infrastructure/langchain/reranker.py`）当前三级回退：百炼 DashScope `qwen3-rerank` -> 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 避免阻塞 event loop；langchain>=1.0 已删 `CrossEncoderReranker`，直接调 `.score([(query,content),...])`） -> **失败保合并顺序 `documents[:top_k]`（BC-010）**。切换为 `bge` Provider 时，第一级可改为自托管远程 BGE `/rerank`。**每层都透传全部 ACL 字段**（document_id/department_ids/role_ids/title/filename），保证 Stage-2 `filter_by_acl` 零信任校验在 rerank 后仍有效。
 
 **MMR 去重**（`context_builder.py:73-127`）：`MMR = λ·relevance - (1-λ)·max_sim`，`λ=0.7`；首篇保检索顺序第 0 个（历史遗留：BC-014 时期分数不可比所以不取 max score；RRF 后分数已可比，但保序逻辑保留无害，且避免单点高分主导）。embedding 不可用回退字符级 Jaccard >0.8 去重。
 
@@ -234,21 +234,21 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 
 **多 agent 并行编排**（`.claude/workflows/quant_eval.wf.js`，3 阶段 13 subagent）：Phase1 6 agent 并行按策略跑切片（pipeline 无 barrier，快策略不等慢策略）→ Phase2 6 judge agent 并行 → Phase3 1 synthesize 出报告。**用更强模型当裁判评生成模型，避免自评偏差**。
 
-> 当前状态：方法论与工具链完整；fast_faq 全量已出结果（faithfulness=1.0、keyword_recall=0.769、answer 正确引用 [1]）；全量 6 策略因 BGE 远程 502 + Docker 中断未跑完。grounded_ratio 全量≈0.11 看似低，但 faithfulness=1.0 且 answer 实际正确——这是 verify_answer 的 Jaccard 规则法对 LLM 改写不敏感的局限（见 §8）。面试讲方法论和 bad case 闭环，不必纠结全量数字。
+> Provider 口径：早期 BGE 运行中断记录仅是历史调试信息；当前正式运行与量化报告统一记录 DashScope `text-embedding-v4` + `qwen3-rerank`。面试只引用带数据集、模型、Git、缓存和检索参数 provenance 的正式报告，不能把不同 Provider 的数字直接比较或混用。
 
 ---
 
 ## 6. 技术亮点（主动讲，每个 30 秒）
 
 1. **策略注入与图解耦**：StateGraph 策略无关，策略拍平进 metadata，加策略不改图（开闭原则）。
-2. **三级 rerank 回退链 + 字段透传**：远程 BGE -> 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 不阻塞） -> 保合并序；**每层透传全部 ACL 字段**，Stage-2 零信任校验在 rerank 后仍有效。langchain>=1.0 删了 `CrossEncoderReranker`，我直接调 `.score()` 绕过。
+2. **三级 rerank 回退链 + 字段透传**：当前百炼 `qwen3-rerank` -> 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 不阻塞） -> 保合并序；**每层透传全部 ACL 字段**，Stage-2 零信任校验在 rerank 后仍有效。langchain>=1.0 删了 `CrossEncoderReranker`，我直接调 `.score()` 绕过。
 3. **零依赖验证层**：三层纯 Python 正则+Jaccard，无 LLM，毫秒级，中文走字符 bigram 不依赖分词器。
 4. **RRF 根因消除分数不可比**：Milvus 余弦与 ES BM25 用 rank 分 `1/(k+rank)` 融合，量级无关天然可比--BC-014 从"绕开坑"升级为"没有坑"。两路分开调（非 QueryFusionRetriever）保留每路降级。
 5. **ACL 三阶段零信任**：预过滤（推存储层）+ 后过滤（rerank 后再校验）+ admin 全量，新文档无 ACL 视 public。
 6. **降级可观测**：每个外部依赖失败 `degradation_events_total` 计数，Prometheus 监控退化率。
 7. **知识缺口闭环**：低忠实度/无结果自动写 KnowledgeGap 表反哺数据治理。
 8. **缓存与策略联动**：`use_cache=False` 的策略绕过缓存读写保鲜。
-9. **远程 BGE 差异化降级**：query embedding 失败时保留 BM25-only；reranker 按远程 → 本地 CrossEncoder → RRF 顺序降级，所有路径保留 ACL 元数据。
+9. **远程模型差异化降级**：DashScope query embedding 失败时保留 BM25-only；reranker 按百炼 API → 本地 CrossEncoder → RRF 顺序降级，所有路径保留 ACL 元数据。代码也可把第一级切换为远程 BGE。
 10. **LangGraph 原生多 agent**：Command handoff + interrupt，零新增依赖，HITL 审批门是企业差异化卖点。
 
 ---
@@ -331,7 +331,7 @@ START → intent_analysis ──(route_by_intent)──┬─ chat ────�
 A: BM25 强在精确术语/编号/专名（"年假"、"VPN-配置"），向量强在语义同义（"批假"≈"申请休假"）。单向量会漏精确匹配，单 BM25 漏语义。合并后用 cross-encoder rerank（看 query-doc 交互）兼顾召回率与精度。代价是要处理两路分数不可比（见 bad case）。
 
 **Q2: rerank 失败了怎么办？**
-A: 三级回退——远程 BGE `/rerank` → 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 不阻塞，langchain>=1.0 删了 `CrossEncoderReranker` 所以直接调 `.score()`） → 保合并顺序 `documents[:top_k]`。**关键是不按原始 score 排**，而且每层都透传全部 ACL 字段让 Stage-2 校验仍有效。现在检索用 RRF 融合分，量级已可比，但保序仍是更稳的选择。每次回退 `degradation_events_total` 计数可监控。
+A: 当前三级回退是百炼 DashScope `qwen3-rerank` → 本地 `HuggingFaceCrossEncoder.score`（`asyncio.to_thread` 不阻塞，langchain>=1.0 删了 `CrossEncoderReranker` 所以直接调 `.score()`） → 保合并顺序 `documents[:top_k]`；如果选择 `bge` Provider，第一级可变成远程 BGE `/rerank`。**关键是不按原始 score 排**，而且每层都透传全部 ACL 字段让 Stage-2 校验仍有效。现在检索用 RRF 融合分，量级已可比，但保序仍是更稳的选择。每次回退 `degradation_events_total` 计数可监控。
 
 **Q3: MMR 放在 retrieval 还是 packing？为什么？**
 A: packing 阶段（送 LLM 前）。去重发生在送 LLM 前，避免上下文冗余浪费 token 预算。λ=0.7 偏相关性。首篇保检索顺序第 0 个而非 max(score)，规避分数不可比。

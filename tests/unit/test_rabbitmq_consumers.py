@@ -206,6 +206,14 @@ class FakeIngestor:
     ) -> None:
         self.parent_deleted.append((document_id, document_version))
 
+    @staticmethod
+    def parent_mean_embeddings(
+        chunks: list[Any], embeddings: dict[str, list[float]]
+    ) -> dict[str, list[float]]:
+        from copilot.infrastructure.llamaindex.ingest import parent_mean_embeddings
+
+        return parent_mean_embeddings(chunks, embeddings)
+
     def build_text_nodes(self, chunks: list[Any], document: Any, embeddings: dict[str, list[float]]) -> list[Any]:
         return [(str(c.id), embeddings.get(str(c.id))) for c in chunks]
 

@@ -233,8 +233,8 @@ class IndexConsumer:
                     c for c in chunks if getattr(c, "chunk_type", "child") == "parent"
                 ]
                 embeddings = await self._resolve_embeddings(children)
-                parent_embeddings = _parent_mean_embeddings(chunks, embeddings)
                 ingestor = self._get_ingestor()
+                parent_embeddings = ingestor.parent_mean_embeddings(chunks, embeddings)
                 es_pipeline = self._get_es_pipeline()
                 if not await is_version_processable(repo, outbox, document_id, event_version):
                     await session.rollback()
@@ -393,37 +393,6 @@ def _document_repo(session: Any) -> Any:
     from copilot.infrastructure.repositories.document import DocumentRepository
 
     return DocumentRepository(session)
-
-
-def _parent_mean_embeddings(
-    chunks: list[Any], child_embeddings: dict[str, list[float]]
-) -> dict[str, list[float]]:
-    """Derive parent vectors as the normalized mean of their children's.
-
-    BGE's 512-token window cannot embed a ~1000-token parent without
-    truncation; the mean of its children's embeddings approximates the
-    section's topic vector at zero extra embedding cost. Parents without any
-    embedded child get no vector (they are still lexically indexed in ES).
-    """
-    import math
-
-    groups: dict[str, list[list[float]]] = {}
-    for chunk in chunks:
-        if getattr(chunk, "chunk_type", "child") != "child":
-            continue
-        parent_id = getattr(chunk, "parent_chunk_id", None)
-        vector = child_embeddings.get(str(chunk.id))
-        if not parent_id or not vector:
-            continue
-        groups.setdefault(str(parent_id), []).append(vector)
-
-    parent_embeddings: dict[str, list[float]] = {}
-    for parent_id, vectors in groups.items():
-        dim = len(vectors[0])
-        mean = [sum(vector[i] for vector in vectors) / len(vectors) for i in range(dim)]
-        norm = math.sqrt(sum(component * component for component in mean)) or 1.0
-        parent_embeddings[parent_id] = [component / norm for component in mean]
-    return parent_embeddings
 
 
 def _gap_repo(session: Any) -> Any:

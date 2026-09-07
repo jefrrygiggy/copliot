@@ -34,12 +34,14 @@ CONFLICT_WARNING_TEMPLATE = (
     "（{sources}）。请以最新生效文件为准，并联系知识管理员核实。\n\n"
 )
 
-_CONFLICT_JUDGE_PROMPT = """你是企业知识库的事实一致性检查器。仅根据给出的引用内容，判断不同引用之间对同一主题/条款是否给出了互相矛盾的规定（例如同一事项的不同数值、不同的流程步骤、互相排斥的条款）。
-
-只回答一个 JSON 对象：{{"conflict": true/false, "subject": "冲突主题(无冲突则为空)", "reason": "一句话依据"}}
-
-引用内容：
-{evidence}"""
+_CONFLICT_JUDGE_PROMPT = (
+    "你是企业知识库的事实一致性检查器。仅根据给出的引用内容，判断不同引用之间"
+    "对同一主题/条款是否给出了互相矛盾的规定（例如同一事项的不同数值、不同的"
+    "流程步骤、互相排斥的条款）。\n\n"
+    '只回答一个 JSON 对象：{{"conflict": true/false, "subject": "冲突主题(无冲突则为空)", "reason": "一句话依据"}}\n\n'
+    "引用内容：\n"
+    "{evidence}"
+)
 
 
 @dataclass(slots=True)

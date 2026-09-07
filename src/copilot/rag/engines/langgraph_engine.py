@@ -61,6 +61,9 @@ def _retrieved_document_to_source(document: dict[str, Any]) -> dict[str, Any]:
         "page_end": document.get("page_end"),
         "token_count": document.get("token_count", 0),
         "parser": document.get("parser", ""),
+        # Actual runtime backend, not merely configured backend. Evaluation
+        # uses this to reject silent remote->local->RRF degradation.
+        "rerank_backend": document.get("rerank_backend", "unknown"),
     }
 
 

@@ -12,6 +12,12 @@ from copilot.application.evaluation.chunk_metrics import (
     evidence_text_coverage_at_k,
 )
 from copilot.application.evaluation.llm_judge import LLMJudge
+from copilot.application.evaluation.metrics import (
+    dedupe_doc_keys,
+    doc_key_from_filename,
+    mrr_at_k,
+    recall_at_k,
+)
 from copilot.infrastructure.database.models.evaluation import (
     EvaluationDatasetModel,
     EvaluationRecordModel,
@@ -19,6 +25,24 @@ from copilot.infrastructure.database.models.evaluation import (
 from copilot.infrastructure.repositories.evaluation import EvaluationRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _tokenize(text: str) -> list[str]:
+    """Project tokenizer (jieba), imported lazily to keep module import light."""
+    from copilot.infrastructure.textutils import tokenize_text
+
+    return tokenize_text(text)
+
+
+def _term_overlap(answer: str, ground_truth: str) -> float:
+    """Fraction of ground-truth jieba terms also present in the answer."""
+    if not answer or not ground_truth:
+        return 0.0
+    truth_terms = set(_tokenize(ground_truth))
+    if not truth_terms:
+        return 0.0
+    answer_terms = set(_tokenize(answer))
+    return len(answer_terms & truth_terms) / len(truth_terms)
 
 
 class EvaluationService:
@@ -30,7 +54,7 @@ class EvaluationService:
         self,
         question: str,
         ground_truth: str,
-        expected_documents: list[dict],
+        expected_documents: list[str],
         *,
         expected_evidence: list[dict] | None = None,
         tenant_id: str | None = None,
@@ -57,7 +81,7 @@ class EvaluationService:
         """Run evaluation against all datasets using the selected RAG engine.
 
         Uses LLM-as-judge for faithfulness, answer_relevancy, completeness,
-        and context_precision. Falls back to simplified metrics if the LLM
+        context_precision, and answer_correctness. Falls back to simplified metrics if the LLM
         judge fails for any individual record.
         """
         from copilot.rag.engines import get_rag_engine
@@ -144,7 +168,10 @@ class EvaluationService:
                 acl_fingerprint=acl_fingerprint,
             )
 
-            # Step 2: Compute deterministic retrieval metrics
+            # Step 2: Compute deterministic retrieval metrics. Document-level,
+            # keyed by filename stem (the same contract as the offline
+            # quant-eval path): chunk ids are unstable across reindexing and
+            # must never appear in ground truth.
             recall = self._calc_recall(sources, ds.expected_documents or [])
             mrr = self._calc_mrr(sources, ds.expected_documents or [])
             expected_evidence = ds.expected_evidence or []
@@ -260,61 +287,70 @@ class EvaluationService:
         sources: list[dict],
         rag_faithfulness: float,
     ) -> dict[str, float]:
-        """Compute fallback scores when LLM judge is unavailable."""
+        """Compute fallback scores when LLM judge is unavailable.
+
+        All five fallbacks stay on a 0-1 scale so they remain comparable with
+        the judge scores they stand in for (the previous raw-score mean
+        leaked a backend-dependent scale into the judge's context_precision
+        column).
+        """
         return {
             "faithfulness": rag_faithfulness,
             "answer_relevancy": self._calc_answer_relevancy(answer, ground_truth),
             "completeness": self._calc_completeness(answer, ground_truth),
             "context_precision": self._calc_context_precision(sources, question),
+            "answer_correctness": round(
+                (
+                    self._calc_answer_relevancy(answer, ground_truth)
+                    + self._calc_completeness(answer, ground_truth)
+                )
+                / 2,
+                3,
+            ),
         }
 
     # --- Deterministic metric helpers ---
 
-    def _calc_recall(self, retrieved: list[dict], expected: list[dict]) -> float:
+    @staticmethod
+    def _retrieved_doc_keys(retrieved: list[dict]) -> list[str]:
+        """Collapse retrieved chunks to an ordered unique list of document keys."""
+        return dedupe_doc_keys(doc_key_from_filename(str(s.get("filename", ""))) for s in retrieved)
+
+    def _calc_recall(self, retrieved: list[dict], expected: list[str]) -> float:
+        """Doc-level Recall@5 against document keys (filename stems)."""
         if not expected:
             return 0.0
-        retrieved_ids = {d.get("id") for d in retrieved}
-        expected_ids = {d.get("id") for d in expected}
-        hits = len(retrieved_ids & expected_ids)
-        return hits / len(expected_ids) if expected_ids else 0.0
+        return recall_at_k(self._retrieved_doc_keys(retrieved), expected, 5)
 
-    def _calc_mrr(self, retrieved: list[dict], expected: list[dict]) -> float:
+    def _calc_mrr(self, retrieved: list[dict], expected: list[str]) -> float:
+        """Doc-level MRR@5 against document keys (filename stems)."""
         if not expected or not retrieved:
             return 0.0
-        expected_ids = {d.get("id") for d in expected}
-        for i, doc in enumerate(retrieved):
-            if doc.get("id") in expected_ids:
-                return 1.0 / (i + 1)
-        return 0.0
+        return mrr_at_k(self._retrieved_doc_keys(retrieved), expected, 5)
 
     def _calc_context_precision(self, retrieved: list[dict], question: str) -> float:
-        """Simplified: average score of top-5 retrieved documents."""
+        """0-1 proxy: fraction of top-5 chunks sharing jieba terms with the question.
+
+        Replaces the old raw-score mean, whose backend-dependent scale was not
+        comparable with the LLM-judge score stored in the same column.
+        """
         if not retrieved:
             return 0.0
-        scores = [d.get("score", 0) for d in retrieved[:5]]
-        return sum(scores) / len(scores) if scores else 0.0
+        terms = set(_tokenize(question))
+        if not terms:
+            return 0.0
+        top = retrieved[:5]
+        hits = sum(1 for d in top if terms & set(_tokenize(str(d.get("content", "")))))
+        return hits / len(top)
 
     def _calc_answer_relevancy(self, answer: str, ground_truth: str) -> float:
-        """Simplified: word overlap ratio.
-        Production: use LLM-as-judge.
-        """
-        if not answer or not ground_truth:
-            return 0.0
-        answer_words = set(answer.split())
-        truth_words = set(ground_truth.split())
-        common = len(answer_words & truth_words)
-        total = len(truth_words)
-        return common / total if total else 0.0
+        """Simplified: jieba term overlap ratio (whitespace split is a no-op
+        for Chinese, so the old fallback returned near-zero noise there)."""
+        return _term_overlap(answer, ground_truth)
 
     def _calc_completeness(self, answer: str, ground_truth: str) -> float:
-        """Simplified: word overlap ratio (same as answer_relevancy fallback)."""
-        if not answer or not ground_truth:
-            return 0.0
-        answer_words = set(answer.split())
-        truth_words = set(ground_truth.split())
-        common = len(answer_words & truth_words)
-        total = len(truth_words)
-        return common / total if total else 0.0
+        """Simplified: jieba term overlap ratio (same as answer_relevancy fallback)."""
+        return _term_overlap(answer, ground_truth)
 
     async def get_history(self, limit: int = 20) -> list[EvaluationRecordModel]:
         return await self.repo.get_history(limit)

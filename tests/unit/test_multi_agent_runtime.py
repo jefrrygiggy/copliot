@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, Send
@@ -384,6 +385,47 @@ def test_capability_catalog_separates_ops_from_quality_tools() -> None:
     assert "list_knowledge_gaps" not in OPS_TOOL_NAMES
 
 
+# ---------------------------------------------------------------------------
+# Fix 2: denied HIGH-risk approval renders a structured rejection
+# ---------------------------------------------------------------------------
+
+
+async def test_ops_denied_approval_renders_structured_rejection() -> None:
+    """A denied approval must leave a structured, non-empty ops output.
+
+    Reproduces the high_risk_approval 0/5 failure mode: without a rendered
+    rejection the synthesis node sees empty agent_outputs and the final
+    answer stays empty.
+    """
+
+    state = _state()
+    state["plan"]["steps"][0] = {
+        "agent": "ops",
+        "task": "将测试文档finance_budget_2026的ACL改为仅角色ENGINEER可见",
+        "depends_on": [],
+    }
+    agent = OpsAgent()
+    agent.llm = MagicMock()
+    agent.llm.ainvoke = AsyncMock(
+        return_value=AIMessage(
+            content='{"tool_name":"update_document_acl","parameters":{"document_id":"d1"}}'
+        )
+    )
+    agent.executor.execute = AsyncMock()
+
+    with patch("copilot.multi_agent.experts.ops.interrupt", return_value={"approved": False}):
+        command = await agent(state)
+
+    output = command.update["agent_outputs"][0]
+    assert output["agent"] == "ops"
+    assert output["success"] is False
+    assert output["result"]["cancelled"] is True
+    assert output["summary"].strip()  # non-empty structured rejection text
+    assert "拒绝" in output["summary"]
+    # The HIGH-risk tool itself must never run.
+    agent.executor.execute.assert_not_awaited()
+
+
 async def test_ops_rejects_tool_outside_capability_allowlist() -> None:
     state = _state()
     state["plan"]["steps"][0] = {
@@ -427,3 +469,200 @@ def test_supervisor_keeps_llm_selected_reviewer_and_enforces_research_dependency
         "reviewer",
     ]
     assert plan["steps"][2]["depends_on"] == [0]
+
+
+# ---------------------------------------------------------------------------
+# Fix 1: planner tool-ownership semantics (ops_then_verify failure mode)
+# ---------------------------------------------------------------------------
+
+
+class TestRequiresOpsAgent:
+    """``requires_ops_agent`` is the code-level ownership check."""
+
+    @pytest.mark.parametrize(
+        "task",
+        [
+            "查看company_handbook的详情",
+            "获取finance_budget_2026的元数据",
+            "上传新员工入职文档",
+            "将测试文档finance_budget_2026的ACL改为仅角色ENGINEER可见",
+            "列出所有文档",
+        ],
+    )
+    def test_document_object_operations_require_ops(self, task: str) -> None:
+        from copilot.multi_agent.capabilities import requires_ops_agent
+
+        assert requires_ops_agent(task) is True
+
+    @pytest.mark.parametrize(
+        "task",
+        [
+            "公司差旅报销流程是什么",
+            "检索其中的关键规定",
+            "假期制度有哪些规定",
+            "解释绩效等级的含义",
+            "核对来源",
+        ],
+    )
+    def test_content_questions_stay_research(self, task: str) -> None:
+        from copilot.multi_agent.capabilities import requires_ops_agent
+
+        assert requires_ops_agent(task) is False
+
+
+def test_supervisor_reassigns_doc_operation_step_to_ops() -> None:
+    """A document-object operation planned as research must run on ops.
+
+    Reproduces the ops_then_verify 0/10 failure mode: the LLM planner
+    assigned "查看X的详情" to research; the code-level check reassigns it.
+    """
+
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"查看company_handbook的详情","depends_on":[]},
+            {"agent":"research","task":"检索其中的关键规定并核对来源","depends_on":[0]},
+            {"agent":"reviewer","task":"复核结论","depends_on":[1]}
+          ],
+          "parallel_groups":[[0],[1],[2]],
+          "needs_human_approval":false
+        }"""
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == ["ops", "research", "reviewer"]
+
+
+def test_supervisor_keeps_genuine_research_steps_unchanged() -> None:
+    """Content-question steps must NOT be hijacked into ops."""
+
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"员工手册中关于报销流程的规定是什么","depends_on":[]}
+          ],
+          "parallel_groups":[[0]],
+          "needs_human_approval":false
+        }"""
+    )
+
+    assert plan["steps"][0]["agent"] == "research"
+
+
+# ---------------------------------------------------------------------------
+# Fix 3 iteration: reviewer guarantee + narrower hijack pattern
+# ---------------------------------------------------------------------------
+
+
+def test_review_requested_appends_reviewer_step() -> None:
+    """An explicit user verification request must yield a reviewer step.
+
+    Reproduces the research_reviewer regression: the planner dropped the
+    reviewer on "请检索并复核结论" questions.
+    """
+
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"检索新员工账号开通流程","depends_on":[]}
+          ],
+          "parallel_groups":[[0]],
+          "needs_human_approval":false
+        }""",
+        question="新研发员工如何完成账号开通？ 请检索并复核结论。",
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == ["research", "reviewer"]
+    assert plan["steps"][1]["depends_on"] == [0]
+
+
+def test_reviewer_not_duplicated_when_planner_already_added_one() -> None:
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"检索账号开通流程","depends_on":[]},
+            {"agent":"reviewer","task":"复核结论","depends_on":[0]}
+          ],
+          "parallel_groups":[[0],[1]],
+          "needs_human_approval":false
+        }""",
+        question="新研发员工如何完成账号开通？ 请检索并复核结论。",
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == ["research", "reviewer"]
+
+
+def test_no_reviewer_appended_without_explicit_request() -> None:
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"检索账号开通流程","depends_on":[]}
+          ],
+          "parallel_groups":[[0]],
+          "needs_human_approval":false
+        }""",
+        question="新研发员工如何完成账号开通？",
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == ["research"]
+
+
+def test_research_task_with_incidental_doc_mention_not_hijacked() -> None:
+    """A research step that merely mentions documents must stay research.
+
+    Regression case: "检索个人信息删除请求从受理到备份清除的流程及相关文档"
+    was hijacked to ops by the old greedy pattern.
+    """
+
+    from copilot.multi_agent.capabilities import requires_ops_agent
+
+    assert requires_ops_agent(
+        "检索个人信息删除请求从受理到备份清除的流程及相关文档"
+    ) is False
+
+
+def test_verification_step_not_hijacked_to_ops() -> None:
+    """"验证访问范围" is a content check, not a document-object operation."""
+
+    from copilot.multi_agent.capabilities import requires_ops_agent
+
+    assert requires_ops_agent("验证访问范围是否生效") is False
+
+
+def test_quality_plan_appends_reviewer() -> None:
+    """Plans with a quality-evaluation step must end with a reviewer check.
+
+    research_quality_parallel failure mode: expected
+    [research, quality, reviewer] but the planner omitted the reviewer.
+    """
+
+    plan = SupervisorNode()._parse_plan(
+        """{
+          "steps": [
+            {"agent":"research","task":"检索客户支持阶段流程","depends_on":[]},
+            {"agent":"quality","task":"分析相关知识缺口和评测指标","depends_on":[0]}
+          ],
+          "parallel_groups":[[0],[1]],
+          "needs_human_approval":false
+        }"""
+    )
+
+    assert [step["agent"] for step in plan["steps"]] == ["research", "quality", "reviewer"]
+    assert plan["steps"][2]["depends_on"] == [1]
+
+
+async def test_degraded_plan_keeps_reviewer_guarantee() -> None:
+    """The JSON-parse-failure fallback must also honor the reviewer contract.
+
+    research_reviewer rows w-03/08/09/10 hit the degraded single-research
+    plan and lost the reviewer despite the explicit "复核" request.
+    """
+
+    node = SupervisorNode()
+    node.llm = MagicMock()
+    node.llm.ainvoke = AsyncMock(return_value=AIMessage(content="not json"))
+
+    command = await node({"question": "远程办公时如何访问生产系统？ 请检索并复核结论。"})
+
+    plan = command.update["plan"]
+    assert [step["agent"] for step in plan["steps"]] == ["research", "reviewer"]
+    assert plan["steps"][1]["depends_on"] == [0]

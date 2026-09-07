@@ -6,7 +6,10 @@ from pydantic import BaseModel, Field
 class DatasetCreateRequest(BaseModel):
     question: str
     ground_truth: str
-    expected_documents: list[dict] = Field(default_factory=list)
+    # Document keys (filename stems, e.g. "company_handbook") — the same shape
+    # as tests/evaluation/datasets/*.jsonl and the offline quant-eval path.
+    # Chunk ids are intentionally NOT accepted: they change on every reindex.
+    expected_documents: list[str] = Field(default_factory=list)
     expected_evidence: list[dict] = Field(default_factory=list)
     category: str = "general"
 
@@ -33,7 +36,7 @@ class DashboardResponse(BaseModel):
 class DatasetItemDTO(BaseModel):
     question: str
     ground_truth: str
-    expected_documents: list[dict] = Field(default_factory=list)
+    expected_documents: list[str] = Field(default_factory=list)
     expected_evidence: list[dict] = Field(default_factory=list)
     category: str = "general"
 

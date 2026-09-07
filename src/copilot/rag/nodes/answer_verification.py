@@ -53,6 +53,11 @@ class AnswerVerificationNode:
             "ungrounded_sentences": result.ungrounded_sentences[:10],
             "hallucination_flags": result.hallucination_flags[:10],
             "citation_coverage": round(result.citation_coverage, 3),
+            "citation_validity": round(result.citation_validity, 3),
+            "citation_correctness": round(result.citation_correctness, 3),
+            "citation_completeness": round(result.citation_completeness, 3),
+            "invalid_citations": result.invalid_citations[:10],
+            "unsupported_cited_sentences": result.unsupported_cited_sentences[:10],
             "level": level,
             "explanation": result.explanation,
         }

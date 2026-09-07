@@ -1,9 +1,13 @@
 """Run LLMJudge over all quant-eval slice records and write judged.json.
 
-Reads each ``<strategy>.json`` slice, runs the 4-dimension LLM-as-judge
-(faithfulness / answer_relevancy / completeness / context_precision) over
+Reads each quant slice, runs the 5-dimension LLM-as-judge
+(faithfulness / answer_relevancy / completeness / context_precision /
+answer_correctness) over
 every record with concurrency, then writes ``judged.json`` in the shape
-``quant_judge_merge.py`` expects: ``{judge_meta: {...}, <strategy>: [...]}``.
+``quant_judge_merge.py`` expects: ``{judge_meta: {...}, <slice-key>: [...]}``.
+The slice key is ``experiment_label`` when present and falls back to
+``strategy`` for old artifacts. This lets one run directory contain
+``baseline`` and ``candidate`` slices that both use the same strategy.
 
 **Provenance:** ``judged.json`` now carries a top-level ``judge_meta`` block
 (model / provider / base_url_host / temperature / prompt_version / judged_at)
@@ -35,9 +39,46 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 logger = logging.getLogger("quant_judge_run")
 
-STRATEGIES = ["fast_faq", "standard", "deep_research"]
+_JUDGE_KEYS = [
+    "faithfulness",
+    "answer_relevancy",
+    "completeness",
+    "context_precision",
+    "answer_correctness",
+]
 
-_JUDGE_KEYS = ["faithfulness", "answer_relevancy", "completeness", "context_precision"]
+
+def slice_key(data: dict, path: Path) -> str:
+    """Stable judge/merge key for one slice artifact."""
+
+    return str(data.get("experiment_label") or data.get("strategy") or path.stem)
+
+
+def find_slice_files(run_dir: Path) -> list[tuple[str, Path]]:
+    """Discover (slice key, path) pairs from slice JSONs in ``run_dir``.
+
+    Strategies are read from the slice content rather than a hardcoded list,
+    so the judge phase stays in sync with whatever quant_eval produced.
+    """
+    out: list[tuple[str, Path]] = []
+    seen: dict[str, Path] = {}
+    for path in sorted(run_dir.glob("*.json")):
+        if path.name == "judged.json":
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "records" in data and "strategy" in data:
+            key = slice_key(data, path)
+            if key in seen:
+                raise ValueError(
+                    f"duplicate slice key {key!r}: {seen[key]} and {path}; "
+                    "set unique --experiment-label values"
+                )
+            seen[key] = path
+            out.append((key, path))
+    return out
 
 
 async def judge_slice(records: list[dict], concurrency: int) -> list[dict]:
@@ -57,7 +98,10 @@ async def judge_slice(records: list[dict], concurrency: int) -> list[dict]:
                 )
                 out: dict = {"id": r.get("id")}
                 for key in _JUDGE_KEYS:
-                    out[key] = round(results[key].score, 3)
+                    # ok=False (LLM/API failure after retries) -> None, so the
+                    # failure is excluded from aggregates instead of entering
+                    # them as a fake 0 score.
+                    out[key] = round(results[key].score, 3) if results[key].ok else None
                 # Persist the judge's reasoning per dimension so bad cases can be
                 # diagnosed later without re-running the (non-deterministic) judge.
                 out["reasoning"] = {
@@ -68,7 +112,7 @@ async def judge_slice(records: list[dict], concurrency: int) -> list[dict]:
                 logger.warning("judge failed for %s: %s", r.get("id"), exc)
                 out = {"id": r.get("id")}
                 for key in _JUDGE_KEYS:
-                    out[key] = 0.0
+                    out[key] = None
                 out["reasoning"] = {key: f"judge failed: {exc}" for key in _JUDGE_KEYS}
                 return out
 
@@ -87,18 +131,21 @@ async def main_async(run_dir: Path, concurrency: int) -> dict:
     logger.info("judge_meta: %s", json.dumps(judge_meta, ensure_ascii=False))
 
     judged: dict[str, object] = {"judge_meta": judge_meta}
-    for strategy in STRATEGIES:
-        slice_path = run_dir / f"{strategy}.json"
-        if not slice_path.exists():
-            logger.warning("missing slice %s", slice_path)
-            continue
+    slice_files = find_slice_files(run_dir)
+    if not slice_files:
+        logger.warning("no slice files found in %s", run_dir)
+    for slice_name, slice_path in slice_files:
         data = json.loads(slice_path.read_text(encoding="utf-8"))
         records = data.get("records", [])
-        logger.info("judging %s: %d records", strategy, len(records))
+        logger.info("judging %s: %d records", slice_name, len(records))
         scores = await judge_slice(records, concurrency)
-        judged[strategy] = scores
-        avg_f = sum(s["faithfulness"] for s in scores) / len(scores) if scores else 0
-        logger.info("  %s done, avg faithfulness=%.3f", strategy, avg_f)
+        judged[slice_name] = scores
+        scored = [s["faithfulness"] for s in scores if s["faithfulness"] is not None]
+        avg_f = sum(scored) / len(scored) if scored else 0
+        logger.info(
+            "  %s done, avg faithfulness=%.3f (%d/%d judged)",
+            slice_name, avg_f, len(scored), len(scores),
+        )
 
     out = run_dir / "judged.json"
     out.write_text(json.dumps(judged, ensure_ascii=False, indent=2), encoding="utf-8")

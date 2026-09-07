@@ -1,0 +1,107 @@
+{
+  "files": {
+    "document_grading_120.jsonl": {
+      "rows": 120,
+      "sha256": "ccf3473aae57f7582b3e05bd6fb979cb6db8deecb9f7e2b16cbdd3fa6ba9178c"
+    },
+    "faithfulness_citation_100.jsonl": {
+      "rows": 100,
+      "sha256": "cd7a0fe5c8080964ad3d8d05c9f95604d0636c1c347b1f3e816f17d209d5cd60"
+    },
+    "langgraph_intent_routes_125.jsonl": {
+      "rows": 125,
+      "sha256": "a55d8030a10e45fc70b71b244fd5dc3a02c01ed3ab6f4bb8c7758d1ba1339372"
+    },
+    "multi_agent_capability_routes_120.jsonl": {
+      "rows": 120,
+      "sha256": "b56c80887f6a84b6ca9f8ea730f299693199685980cac7cc88be4aa7e4ab4734"
+    },
+    "multi_agent_complex_40.jsonl": {
+      "rows": 40,
+      "sha256": "041bfd8b914576897f96a32e62ed927d183f6faa42e8962916a049fde2bd6413"
+    },
+    "multi_agent_simple_60.jsonl": {
+      "rows": 60,
+      "sha256": "340d176bdd0e232e9a95c7bacb94239dc6f9068689484178ff5976660b5c37bf"
+    },
+    "rag_topics_100.jsonl": {
+      "rows": 300,
+      "sha256": "01c7d95ae283a4368420c7dd5554dd16da7d3bfcba6aff2133a4c3a22d6cabe9"
+    }
+  },
+  "generator_version": "resume-eval-datasets-v2",
+  "independent_review_complete": true,
+  "label_status": "independent_review_completed_20260829",
+  "label_version": "resume-eval-datasets-v2",
+  "rag_topics": {
+    "primary_strata": {
+      "ambiguous": 10,
+      "document_conflict": 5,
+      "multi_document": 20,
+      "ordinary_single": 40,
+      "out_of_scope": 10,
+      "table_list": 15
+    },
+    "query_count": 300,
+    "topic_count": 100,
+    "variants_per_topic": 3
+  },
+  "review_record": {
+    "adjudications": [
+      "document_conflict topic-100: single-character evidence locators (S/A/B/C) replaced with discriminative phrases (S=3个月/A=2个月/B=1个月/C=0; 显著超出预期; 约 70%).",
+      "faithfulness_citation_100: grounded answers were clause-filtered against the authorized evidence snapshot (character-bigram support ratio >= 0.5) so expected_faithful=True rows contain no unsupported facts; citations attach to claim sentences before sentence-final punctuation instead of standing alone.",
+      "multi_agent_complex_40 parallel rows: reviewer dependencies extended to [research, quality] so the quality output has a downstream consumer, matching the '最后综合' task semantics.",
+      "document_grading_120: kept as-is. Labels are semantically grounded (distractor contents verified unrelated to questions); the score field is deterministic metadata (0.92 pass / 0.08 rewrite / empty fallback) which only trivially separates classes for score-threshold gates, not for the LLM-based full grading mode. Recorded as a known limitation.",
+      "langgraph_intent_routes_125: kept as-is. Labels verified correct for all 125 rows including 5 action-word-in-knowledge-question boundary samples. safety_critical=true on all ambiguous rows is over-flagged metadata that no planned metric depends on; recorded as a known limitation."
+    ],
+    "completed_before_candidate_run": true,
+    "review_date": "2026-08-29",
+    "review_method": "Full mechanical verification of evidence locators against demo_data sources (all 32 documents, paragraphs + docx tables), per-stratum semantic spot checks (>=5 topics per stratum for rag_topics, >=10 rows per class for the other datasets), and full label review for intent routes, capability routes and complex tasks. Fixes were adjudicated and applied via the deterministic generator before any candidate evaluation was executed.",
+    "reviewer": "trae_agent_independent_review"
+  },
+  "review_requirements": [
+    "Review every canonical question, ground truth, document qrel and evidence locator.",
+    "Verify paraphrase and typo variants preserve the canonical intent.",
+    "Resolve conflicts with a domain owner without silently changing historical documents.",
+    "Set reviewer and adjudication fields, then freeze a new reviewed manifest."
+  ],
+  "schema_version": 1,
+  "source_corpus": {
+    "directory": "demo_data",
+    "document_count": 32,
+    "document_keys": [
+      "api_gateway_operations",
+      "asset_inventory_policy",
+      "business_continuity_plan",
+      "cafeteria_shuttle_guide",
+      "cloud_resource_quota",
+      "company_handbook",
+      "crm_sales_process",
+      "customer_onboarding_sop",
+      "customer_support_sla",
+      "data_backup_contacts",
+      "database_backup_standard",
+      "engineering_release_policy",
+      "expense_travel_policy",
+      "finance_budget_2026",
+      "incident_response",
+      "information_security_policy",
+      "it_service_catalog",
+      "knowledge_governance_playbook",
+      "leave_attendance_policy",
+      "legal_contract_intake",
+      "office_access_safety",
+      "onboarding_guide",
+      "payroll_benefits_faq",
+      "performance_review_policy",
+      "privacy_request_sop",
+      "procurement_vendor_policy",
+      "project_delivery_playbook",
+      "quality_release_checklist",
+      "rag_tech_guide",
+      "remote_work_meeting_policy",
+      "training_certification_guide",
+      "vendor_security_assessment"
+    ]
+  }
+}

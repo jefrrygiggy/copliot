@@ -28,34 +28,34 @@ class TestRetrievalMetrics:
     def test_recall_full_match(self, service):
         """Test recall when all expected documents are retrieved."""
         retrieved = [
-            {"id": "doc-001"},
-            {"id": "doc-002"},
-            {"id": "doc-003"},
+            {"filename": "doc-001.txt"},
+            {"filename": "doc-002.txt"},
+            {"filename": "doc-003.txt"},
         ]
-        expected = [{"id": "doc-001"}, {"id": "doc-002"}]
+        expected = ["doc-001", "doc-002"]
         recall = service._calc_recall(retrieved, expected)
         assert recall == 1.0
 
     def test_recall_partial_match(self, service):
         """Test recall when only some expected documents are retrieved."""
         retrieved = [
-            {"id": "doc-001"},
-            {"id": "doc-004"},
+            {"filename": "doc-001.txt"},
+            {"filename": "doc-004.txt"},
         ]
-        expected = [{"id": "doc-001"}, {"id": "doc-002"}]
+        expected = ["doc-001", "doc-002"]
         recall = service._calc_recall(retrieved, expected)
         assert recall == 0.5  # 1 out of 2
 
     def test_recall_no_match(self, service):
         """Test recall when no expected documents are retrieved."""
-        retrieved = [{"id": "doc-003"}, {"id": "doc-004"}]
-        expected = [{"id": "doc-001"}, {"id": "doc-002"}]
+        retrieved = [{"filename": "doc-003.txt"}, {"filename": "doc-004.txt"}]
+        expected = ["doc-001", "doc-002"]
         recall = service._calc_recall(retrieved, expected)
         assert recall == 0.0
 
     def test_recall_empty_expected(self, service):
         """Test recall with empty expected list."""
-        retrieved = [{"id": "doc-001"}]
+        retrieved = [{"filename": "doc-001.txt"}]
         expected = []
         recall = service._calc_recall(retrieved, expected)
         assert recall == 0.0
@@ -63,43 +63,42 @@ class TestRetrievalMetrics:
     def test_mrr_first_match(self, service):
         """Test MRR when first expected document is first."""
         retrieved = [
-            {"id": "doc-001"},
-            {"id": "doc-002"},
-            {"id": "doc-003"},
+            {"filename": "doc-001.txt"},
+            {"filename": "doc-002.txt"},
+            {"filename": "doc-003.txt"},
         ]
-        expected = [{"id": "doc-001"}]
+        expected = ["doc-001"]
         mrr = service._calc_mrr(retrieved, expected)
         assert mrr == 1.0  # 1/1
 
     def test_mrr_second_match(self, service):
         """Test MRR when expected document is second."""
         retrieved = [
-            {"id": "doc-003"},
-            {"id": "doc-001"},
-            {"id": "doc-002"},
+            {"filename": "doc-003.txt"},
+            {"filename": "doc-001.txt"},
+            {"filename": "doc-002.txt"},
         ]
-        expected = [{"id": "doc-001"}]
+        expected = ["doc-001"]
         mrr = service._calc_mrr(retrieved, expected)
         assert mrr == 0.5  # 1/2
 
     def test_mrr_no_match(self, service):
         """Test MRR when no expected document is found."""
-        retrieved = [{"id": "doc-003"}, {"id": "doc-004"}]
-        expected = [{"id": "doc-001"}]
+        retrieved = [{"filename": "doc-003.txt"}, {"filename": "doc-004.txt"}]
+        expected = ["doc-001"]
         mrr = service._calc_mrr(retrieved, expected)
         assert mrr == 0.0
 
     def test_context_precision(self, service):
-        """Test context precision calculation."""
+        """Context precision fallback is the 0-1 question-term coverage of the
+        top-5 chunks (jieba tokens), not a backend-scale raw-score mean."""
         retrieved = [
-            {"score": 0.9},
-            {"score": 0.8},
-            {"score": 0.7},
-            {"score": 0.6},
-            {"score": 0.5},
+            {"content": "test coverage of the question terms"},
+            {"content": "test question answered here"},
+            {"content": "unrelated content entirely"},
         ]
         precision = service._calc_context_precision(retrieved, "test question")
-        assert precision == 0.7  # average of top 5
+        assert precision == pytest.approx(2 / 3)
 
     def test_context_precision_empty(self, service):
         """Test context precision with empty retrieved."""
@@ -127,8 +126,8 @@ class TestFallbackMetrics:
 
     def test_answer_relevancy_no_overlap(self, service):
         """Test answer relevancy with no overlap."""
-        answer = "这是完全不相关的内容"
-        ground_truth = "年假政策是完全不同的话题"
+        answer = "今天天气晴朗适合户外运动"
+        ground_truth = "报销流程需要发票与审批"
         relevancy = service._calc_answer_relevancy(answer, ground_truth)
         assert relevancy == 0.0
 

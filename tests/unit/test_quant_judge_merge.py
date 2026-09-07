@@ -30,7 +30,13 @@ def merge_mod():
     return mod
 
 
-def _write_slice(path: Path, strategy: str, n: int = 2) -> None:
+def _write_slice(
+    path: Path,
+    strategy: str,
+    n: int = 2,
+    *,
+    experiment_label: str | None = None,
+) -> None:
     records = [
         {
             "id": f"eval-{i:03d}",
@@ -44,6 +50,8 @@ def _write_slice(path: Path, strategy: str, n: int = 2) -> None:
         for i in range(1, n + 1)
     ]
     data = {"strategy": strategy, "records": records, "summary": {"count": n}}
+    if experiment_label:
+        data["experiment_label"] = experiment_label
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
@@ -66,6 +74,7 @@ class TestMergeJudgeMeta:
                     "answer_relevancy": 0.85,
                     "completeness": 0.8,
                     "context_precision": 0.88,
+                    "answer_correctness": 0.86,
                     "reasoning": {"faithfulness": "grounded", "answer_relevancy": "on-topic",
                                   "completeness": "covers", "context_precision": "relevant"},
                 },
@@ -75,6 +84,7 @@ class TestMergeJudgeMeta:
                     "answer_relevancy": 0.6,
                     "completeness": 0.5,
                     "context_precision": 0.6,
+                    "answer_correctness": 0.64,
                     "reasoning": {"faithfulness": "partial", "answer_relevancy": "vague",
                                   "completeness": "missing", "context_precision": "mixed"},
                 },
@@ -94,10 +104,14 @@ class TestMergeJudgeMeta:
         rec1 = next(r for r in slice_data["records"] if r["id"] == "eval-001")
         assert rec1["judge"]["faithfulness"] == 0.9
         assert rec1["judge"]["context_precision"] == 0.88
+        assert rec1["judge"]["answer_correctness"] == 0.86
         assert rec1["judge"]["reasoning"]["faithfulness"] == "grounded"
         assert rec1["judge"]["reasoning"]["context_precision"] == "relevant"
         # summary re-aggregated with judge scores present
         assert slice_data["summary"]["generation"]["faithfulness"] == pytest.approx(0.8, abs=0.001)
+        assert slice_data["summary"]["generation"]["answer_correctness"] == pytest.approx(
+            0.75, abs=0.001
+        )
 
 
 class TestMergeBackwardCompat:
@@ -144,3 +158,71 @@ class TestMergeBackwardCompat:
         assert "standard" in report
         assert "judge_meta" not in report  # not treated as a strategy
         assert report["standard"]["merged"] == 1
+
+
+class TestMergeJudgeFailureNone:
+    def test_failed_judge_scores_merge_as_none_and_leave_mean(self, tmp_path: Path, merge_mod):
+        """A judge failure is persisted as None (not 0.0), so the aggregate
+        excludes it: with one scored and one failed record the faithfulness
+        mean equals the scored record's value, and the summary reports how
+        many records were actually judged."""
+        _write_slice(tmp_path / "standard.json", "standard")
+        judged = {
+            "standard": [
+                {"id": "eval-001", "faithfulness": 0.8, "answer_relevancy": 0.7,
+                 "completeness": 0.6, "context_precision": 0.5,
+                 "reasoning": {"faithfulness": "ok"}},
+                {"id": "eval-002", "faithfulness": None, "answer_relevancy": None,
+                 "completeness": None, "context_precision": None,
+                 "reasoning": {"faithfulness": "LLM judge failed after 3 attempts: boom"}},
+            ],
+        }
+        (tmp_path / "judged.json").write_text(json.dumps(judged), encoding="utf-8")
+
+        report = merge_mod.merge(tmp_path, tmp_path / "judged.json")
+
+        assert report["standard"]["merged"] == 2
+        slice_data = json.loads((tmp_path / "standard.json").read_text(encoding="utf-8"))
+        rec2 = next(r for r in slice_data["records"] if r["id"] == "eval-002")
+        assert rec2["judge"]["faithfulness"] is None
+        generation = slice_data["summary"]["generation"]
+        assert generation["faithfulness"] == pytest.approx(0.8, abs=0.001)  # not 0.4
+        assert generation["judged"] == 1
+        assert generation["judge_missing"] == 1
+
+
+class TestMergeExperimentLabels:
+    def test_same_strategy_baseline_candidate_do_not_overwrite(self, tmp_path: Path, merge_mod):
+        _write_slice(
+            tmp_path / "baseline.json",
+            "standard",
+            n=1,
+            experiment_label="baseline",
+        )
+        _write_slice(
+            tmp_path / "candidate.json",
+            "standard",
+            n=1,
+            experiment_label="candidate",
+        )
+        judged = {
+            "baseline": [
+                {"id": "eval-001", "faithfulness": 0.5, "answer_relevancy": 0.5,
+                 "completeness": 0.5, "context_precision": 0.5}
+            ],
+            "candidate": [
+                {"id": "eval-001", "faithfulness": 0.9, "answer_relevancy": 0.9,
+                 "completeness": 0.9, "context_precision": 0.9}
+            ],
+        }
+        judged_path = tmp_path / "judged.json"
+        judged_path.write_text(json.dumps(judged), encoding="utf-8")
+
+        report = merge_mod.merge(tmp_path, judged_path)
+
+        assert report["baseline"]["merged"] == 1
+        assert report["candidate"]["merged"] == 1
+        baseline = json.loads((tmp_path / "baseline.json").read_text(encoding="utf-8"))
+        candidate = json.loads((tmp_path / "candidate.json").read_text(encoding="utf-8"))
+        assert baseline["records"][0]["judge"]["faithfulness"] == 0.5
+        assert candidate["records"][0]["judge"]["faithfulness"] == 0.9

@@ -2,6 +2,23 @@
 
 Utility scripts for the Enterprise Knowledge Copilot project.
 
+## generate_resume_eval_datasets.py
+
+Builds the deterministic draft data used by the resume-focused RAG, LangGraph and Multi-Agent evaluation plan.
+It writes seven JSONL datasets plus `tests/evaluation/datasets/resume_eval_manifest.json`, and validates every
+positive evidence locator against the 32 checked-in demo documents across TXT, Markdown, DOCX and PDF.
+
+```powershell
+# Generate or refresh the data files and manifest
+.venv\Scripts\python.exe scripts\generate_resume_eval_datasets.py
+
+# Fail if checked-in data, hashes, labels or source evidence no longer match
+.venv\Scripts\python.exe scripts\generate_resume_eval_datasets.py --check
+```
+
+All generated labels use `draft_pending_independent_review`. Passing the generator checks proves deterministic
+provenance and corpus grounding; it does not by itself make the data independently reviewed human gold.
+
 ## collect_metrics.py
 
 Collects RAG traces, evaluation metrics, knowledge gap statistics, and

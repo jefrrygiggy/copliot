@@ -6,6 +6,7 @@ Usage:
     python sshrun.py --put <local> <remote>      # upload a file
 """
 import sys
+
 import paramiko
 
 HOST = "117.72.104.84"
@@ -63,8 +64,8 @@ def put(local, remote):
 
 
 def run_script(path, timeout=1800):
-    with open(path, "r", encoding="utf-8") as f:
-        script = f.read()
+    with open(path, encoding="utf-8") as f:
+        _script = f.read()  # noqa: F841 - kept for debugging parity
     remote = "/tmp/_bge_stage.sh"
     put(path, remote)
     return run(f"bash {remote}", timeout=timeout)

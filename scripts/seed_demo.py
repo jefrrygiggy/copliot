@@ -564,6 +564,13 @@ async def _upsert_documents(
         document.document_hash = content_hash
         document.upload_user_id = str(users["admin_demo"].id)
         document.version = 1
+        # Chunks are (re)inserted at document_version=1 below, and the
+        # DocumentModel.chunks relationship only loads rows whose
+        # document_version equals active_version. A doc left at
+        # active_version=2 by an earlier seeding would have its new v1
+        # chunks invisible to _index_documents -> silently not indexed.
+        document.active_version = 1
+        document.pending_version = None
         document.retry_count = 0
         document.status = "PROCESSING" if database_only else "INDEXING"
 
@@ -572,7 +579,7 @@ async def _upsert_documents(
                 select(DocumentModel).where(
                     DocumentModel.id != doc_id,
                     DocumentModel.tenant_id == TENANT_ID,
-                    DocumentModel.filename == spec.key,
+                    DocumentModel.filename == spec.filename,
                     DocumentModel.document_hash == content_hash,
                     DocumentModel.status != "DELETED",
                 )
@@ -792,11 +799,19 @@ async def _upload_sources() -> None:
 
 async def _index_documents(document_ids: list[str]) -> list[str]:
     from copilot.infrastructure.database.connection import async_session_factory
+    from copilot.infrastructure.elasticsearch.pipeline import (
+        es_delete_document_version,
+        es_index_nodes,
+    )
     from copilot.infrastructure.langchain.embeddings import aembed_documents
     from copilot.infrastructure.llamaindex.ingest import (
+        build_parent_text_nodes,
         build_text_nodes,
         delete_document_from_stores,
+        delete_parent_document_version,
         ingest_nodes,
+        ingest_parent_nodes,
+        parent_mean_embeddings,
     )
     from copilot.infrastructure.llamaindex.settings import configure_llamaindex
 
@@ -815,11 +830,21 @@ async def _index_documents(document_ids: list[str]) -> list[str]:
             document = result.scalar_one()
             try:
                 child_chunks = [chunk for chunk in document.chunks if chunk.chunk_type == "child"]
+                parent_chunks = [chunk for chunk in document.chunks if chunk.chunk_type == "parent"]
                 vectors = await aembed_documents([chunk.chunk_text for chunk in child_chunks])
                 embeddings = {str(chunk.id): vector for chunk, vector in zip(child_chunks, vectors, strict=True)}
-                nodes = build_text_nodes(document.chunks, document, embeddings)
-                await delete_document_from_stores(doc_id)
-                await ingest_nodes(nodes)
+                document_version = int(document.active_version or document.version or 1)
+                parent_embeddings = parent_mean_embeddings(document.chunks, embeddings)
+                child_nodes = build_text_nodes(child_chunks, document, embeddings)
+                parent_nodes = build_parent_text_nodes(
+                    parent_chunks, document, parent_embeddings
+                )
+                await delete_document_from_stores(doc_id, document_version)
+                await delete_parent_document_version(doc_id, document_version)
+                await es_delete_document_version(doc_id, document_version)
+                await ingest_nodes(child_nodes)
+                await ingest_parent_nodes(parent_nodes)
+                await es_index_nodes(child_nodes + parent_nodes)
                 document.status = "READY"
             except Exception as exc:  # noqa: BLE001 - isolate one demo document
                 document.status = "FAILED"
@@ -892,7 +917,7 @@ async def main() -> int:
         return 1
 
     if failures:
-        print("seeded relational data, but dense indexing failed:", file=sys.stderr)
+        print("seeded relational data, but dual indexing failed:", file=sys.stderr)
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1

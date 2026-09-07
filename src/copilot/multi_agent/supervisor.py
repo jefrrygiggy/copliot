@@ -14,8 +14,13 @@ from copilot.multi_agent.capabilities import (
     canonical_agent_name,
     is_plannable_agent,
     planner_capabilities_prompt,
+    requires_ops_agent,
 )
 from copilot.multi_agent.state import Plan, PlanStep
+
+# Explicit user-side verification requests force a reviewer step (see
+# _parse_plan's code-level reviewer guarantee).
+_REVIEW_REQUESTED = re.compile(r"(复核|核查|交叉检查|验证结论|请验证)")
 
 PLAN_PROMPT = """你是任务规划器。把用户请求分解成可由专家 agent 执行的步骤。
 
@@ -27,8 +32,11 @@ PLAN_PROMPT = """你是任务规划器。把用户请求分解成可由专家 ag
 2. 标注每步依赖哪些前序步骤（下标从0开始，空数组表示可立即执行）
 3. 标出可并行的步骤组
 4. 若含 ops 的 HIGH 风险操作（例如修改文档 ACL），设 needs_human_approval=true
-5. 简单FAQ不要使用 reviewer；仅当跨多文档、涉及金额/制度/合规、存在结论冲突，或用户明确要求核查时加入 reviewer
+5. 简单FAQ不要使用 reviewer；但用户明确要求"复核/核查/交叉检查/验证结论"时必须加入 reviewer
 6. reviewer 必须依赖它要复核的 research 步骤
+7. 步骤类型归属：
+   - 针对**具体文档对象**的动作（查看某文档详情、上传、修改ACL、列出文档）→ ops
+   - 回答内容问题、检索证据、**验证/复核操作结果或访问范围**→ research 或 reviewer，绝不要排给 ops
 
 返回 JSON：
 {{"steps":[{{"agent":"...","task":"...","depends_on":[]}}],
@@ -95,11 +103,20 @@ class SupervisorNode:
                 )),
                  HumanMessage(content=question)]
             )
-            plan = self._parse_plan(extract_text(resp))
+            plan = self._parse_plan(extract_text(resp), question=question)
         except Exception:
             # 规划失败 → 降级为单 research
             plan = Plan(steps=[{"agent": "research", "task": question, "depends_on": []}],
                         parallel_groups=[[0]], needs_human_approval=False)
+            # The degraded plan bypasses _parse_plan's reviewer guarantee —
+            # apply it here too (same contract, same failure mode).
+            if question and _REVIEW_REQUESTED.search(question):
+                plan["steps"].append({
+                    "agent": "reviewer",
+                    "task": "复核上述结论",
+                    "depends_on": [0],
+                })
+                plan["parallel_groups"].append([1])
         return {"plan": plan, "current_step": 0}
 
     @staticmethod
@@ -167,7 +184,7 @@ class SupervisorNode:
             answer = "\n\n".join(o["summary"] for o in outputs)
         return {"final_answer": answer}
 
-    def _parse_plan(self, text: str) -> Plan:
+    def _parse_plan(self, text: str, *, question: str | None = None) -> Plan:
         text = text.strip()
         if "```" in text:
             text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -181,6 +198,13 @@ class SupervisorNode:
             agent = canonical_agent_name(raw_agent)
             if not is_plannable_agent(agent):
                 agent = "research"
+            # Code-level ownership check (prompt-independent): a document-
+            # object operation step must run on ops regardless of what the
+            # LLM planner chose. E.g. "查看company_handbook的详情" planned as
+            # research is reassigned to ops (ops_then_verify failure mode).
+            task_text = str(raw_step.get("task") or "")
+            if agent != "ops" and requires_ops_agent(task_text):
+                agent = "ops"
             index_map[old_index] = len(retained)
             retained.append((old_index, raw_step, agent))
 
@@ -209,6 +233,36 @@ class SupervisorNode:
             steps.append(step)
         if not steps:
             raise ValueError("Supervisor returned an empty plan")
+
+        # Code-level reviewer guarantee (prompt-independent): when the user
+        # explicitly asks for verification ("请检索并复核结论" …) the plan MUST
+        # contain a reviewer step. The LLM planner frequently drops it on
+        # "simple FAQ" grounds (research_reviewer regression, fix iteration 2).
+        if question and _REVIEW_REQUESTED.search(question) and not any(
+            step["agent"] == "reviewer" for step in steps
+        ):
+            research_indices = [
+                index for index, step in enumerate(steps) if step["agent"] == "research"
+            ]
+            reviewer_deps = research_indices or [len(steps) - 1]
+            steps.append({
+                "agent": "reviewer",
+                "task": "复核上述结论",
+                "depends_on": sorted(reviewer_deps),
+            })
+        elif any(step["agent"] == "quality" for step in steps) and not any(
+            step["agent"] == "reviewer" for step in steps
+        ):
+            # Evaluation conclusions should be reviewer-checked before they
+            # reach the user (research_quality_parallel failure mode).
+            quality_indices = [
+                index for index, step in enumerate(steps) if step["agent"] == "quality"
+            ]
+            steps.append({
+                "agent": "reviewer",
+                "task": "复核评测结论",
+                "depends_on": sorted(quality_indices),
+            })
 
         groups: list[list[int]] = []
         assigned: set[int] = set()

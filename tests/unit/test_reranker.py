@@ -131,6 +131,7 @@ class TestRerankFieldPreservation:
         assert out[0]["department_ids"] == ["dept-1"]
         assert out[1]["document_id"] == "d2"
         assert out[1]["department_ids"] == ["dept-2"]
+        assert {item["rerank_backend"] for item in out} == {"rrf_fallback"}
 
 
 class TestLocalCrossEncoderPath:
@@ -215,6 +216,7 @@ class TestLocalCrossEncoderPath:
 
         local.assert_awaited_once_with("query", docs, 5)
         assert [item["id"] for item in out] == ["c2", "c1"]
+        assert {item["rerank_backend"] for item in out} == {"bge_local_fallback"}
 
     @pytest.mark.asyncio
     async def test_local_runs_score_off_the_event_loop(self) -> None:

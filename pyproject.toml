@@ -26,8 +26,7 @@ dependencies = [
     "minio>=7.0.0",
     # Milvus
     "pymilvus>=2.4.0",
-    # Lexical retrieval leg (Elasticsearch, BM25-scored inverted index);
-    # jieba remains the shared tokenizer for evaluation metrics.
+    # BM25 (in-process, replaces Elasticsearch) - jieba for Chinese tokenization
     "jieba>=0.42.1",
     # LangChain
     "langchain>=0.3.0",
@@ -70,6 +69,7 @@ dev = [
     "mypy>=1.10.0",
     "aiosqlite>=0.22.1",
     "types-PyYAML>=6.0.0",
+    "pyarrow>=20,<22",
 ]
 
 [build-system]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,3 +107,70 @@ class TestExperimentMetadata:
     def test_strategy_recorded_in_rag_config(self, quant_eval_mod):
         for strat in ("fast_faq", "standard", "deep_research"):
             assert quant_eval_mod._experiment_metadata(strat)["rag_config"]["strategy"] == strat
+
+
+@pytest.mark.asyncio
+async def test_run_one_surfaces_generation_error_and_runtime_reranker(quant_eval_mod):
+    class FakeEngine:
+        async def query(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                answer="抱歉，生成回答时出现错误。",
+                sources=[
+                    {
+                        "filename": "policy.md",
+                        "content": "policy",
+                        "rerank_backend": "rrf_fallback",
+                    }
+                ],
+                faithfulness_score=0.0,
+                metadata={
+                    "generation_error": {
+                        "type": "APIStatusError",
+                        "message": "rate limited",
+                    }
+                },
+            )
+
+    record = await quant_eval_mod.run_one(
+        FakeEngine(),
+        {
+            "id": "eval-x",
+            "question": "policy?",
+            "expected_documents": ["policy"],
+        },
+        "standard",
+        "user-x",
+    )
+
+    assert record["error"] == "APIStatusError: rate limited"
+    assert record["rerank_backends"] == ["rrf_fallback"]
+
+
+@pytest.mark.asyncio
+async def test_run_one_records_correct_refusal(quant_eval_mod):
+    class FakeEngine:
+        async def query(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                answer="当前知识库未覆盖该政策，无法根据现有资料回答。",
+                sources=[],
+                faithfulness_score=1.0,
+                metadata={"intent": "knowledge"},
+            )
+
+    record = await quant_eval_mod.run_one(
+        FakeEngine(),
+        {
+            "id": "oos-1",
+            "topic_id": "oos-topic",
+            "question": "宠物能带进办公室吗？",
+            "expected_documents": [],
+            "expected_response_mode": "refuse",
+            "expected_answerability": False,
+        },
+        "standard",
+        "user-x",
+    )
+    assert record["response_mode_evaluation"]["correct"] is True
+    assert record["expected_answerability"] is False

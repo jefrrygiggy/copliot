@@ -22,7 +22,7 @@
 3. **配置环境变量**
    ```bash
    Copy-Item .env.example .env
-   # 编辑 .env，选择一个 LLM provider，并填写对应模型与 embedding/rerank key
+   # 编辑 .env；当前 embedding/rerank 使用 DashScope，需填写 DASHSCOPE_API_KEY
    notepad .env          # Windows
    ```
 
